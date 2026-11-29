@@ -1,0 +1,23 @@
+[Unit]
+Description=Tabehodai public cohort portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tabehodai-web
+WorkingDirectory=/opt/tabehodai/apps/portal
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/tabehodai-cohort/web.env
+ExecStart=/usr/bin/env node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 18300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

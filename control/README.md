@@ -1,6 +1,5 @@
-# control
+# Control
 
-Cohort control plane: members, signup, Stripe SetupIntents and the
-threshold charge, key issue and revocation, plans and seats. Postgres.
-Payments sit behind a thin interface (ADR 004). Never on the inference
-path.
+The [cohort control plane](cohorts/README.md) manages organizer-owned cohorts,
+email confirmation, capacity reservations, and one-time member access in
+PostgreSQL. The inference gateway handles member requests directly.

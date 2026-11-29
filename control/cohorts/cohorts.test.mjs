@@ -1,0 +1,387 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { promisify } from "node:util";
+
+import { openCredential, sealCredential } from "./credentials.mjs";
+
+const install = fileURLToPath(new URL("./install.sql", import.meta.url));
+const command = promisify(execFile);
+const args = ["-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"];
+const model = "swift-flash-next-cohort";
+const owner = "friend-organizer";
+const allowanceId = randomUUID();
+const wrappingKey = "fa".repeat(32);
+const hash = (text) => createHash("sha256").update(text).digest("hex");
+const literal = (str) => "'" + str.replaceAll("'", "''") + "'";
+const quote = (value) => typeof value === "number" ? String(value) : literal(value);
+const call = (name, ...inputs) => `SELECT tabehodai_cohort.${name}(${inputs.map(quote).join(", ")})`;
+const role = (as, sql) => `SET ROLE tabehodai_cohort_${as}; ${sql}`;
+
+async function query(as, sql) {
+  const { stdout } = await command("psql", [...args, "-c", as ? role(as, sql) : sql]);
+  return stdout.trim();
+}
+
+async function rpc(as, name, ...inputs) {
+  const output = await query(as, call(name, ...inputs));
+  if (output === "t" || output === "f") return output === "t";
+  return output ? JSON.parse(output) : null;
+}
+
+const web = (name, ...values) => rpc("web", name, ...values);
+const worker = (name, ...values) => rpc("worker", name, ...values);
+const take = (name = "test-worker", lease = 60) => worker("claim_job", name, lease);
+
+async function rejects(queryPromise, code) {
+  await assert.rejects(queryPromise, (error) => {
+    assert.match(error.stderr, new RegExp(`ERROR: +${code}:`));
+    return true;
+  });
+}
+
+function setup() {
+  execFileSync("psql", [...args, "-f", install], { stdio: "pipe" });
+  return query(null, `
+    TRUNCATE tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
+             tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
+    INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
+    INSERT INTO tabehodai_cohort.offer (model, duration_options_seconds, max_members,
+                                       max_concurrency, join_window_seconds)
+    VALUES (${literal(model)}, ARRAY[60, 3600], 4, 4, 86400);
+  `);
+}
+
+async function create({ seats = 2, duration = 60 } = {}) {
+  const id = randomUUID();
+  const invitation = hash(randomUUID());
+  const cohort = await web("create_cohort", owner, id, model, duration, seats, seats, invitation);
+  assert.equal(cohort.id, id);
+  return { id, invitation };
+}
+
+function address(email) {
+  return { email, receipt: hash(randomUUID()), verification: hash(randomUUID()), claim: hash(randomUUID()) };
+}
+
+async function join(cohort, ...participants) {
+  for (const p of participants) {
+    const receipt = await web("join_cohort", cohort.invitation, p.email, p.receipt);
+    assert.equal(receipt.cohortId, cohort.id);
+    assert.equal(receipt.confirmedAt, null);
+  }
+}
+
+async function verificationJobs(...participants) {
+  for (const p of participants) {
+    const job = await take();
+    assert.equal(job.kind, "confirm");
+    assert.equal(job.members.length, 1);
+    const recipient = participants.find((candidate) => candidate.email.trim().toLowerCase() === job.members[0].email);
+    assert.ok(recipient);
+    assert.ok(Date.parse(job.validUntil) > Date.now());
+    recipient.id = job.members[0].id;
+    assert.equal(await worker("record_verification_hash", job.id, job.leaseToken, recipient.verification), true);
+    assert.equal(await worker("complete_job", job.id, job.leaseToken), true);
+  }
+}
+
+async function queueOne() {
+  const cohort = await create({ seats: 1 });
+  const p = address("fixture@example.test");
+  await join(cohort, p);
+  await verificationJobs(p);
+  await web("confirm_contact", p.verification);
+  return { ...cohort, participant: p };
+}
+
+test("organizer boundaries, invite expiry and bounded unverified signups", async () => {
+  await setup();
+  assert.deepEqual(await web("offerings"), [
+    { model, durationOptionsSeconds: [60, 3600], maxMembers: 4, maxConcurrency: 4, joinWindowSeconds: 86400 },
+  ]);
+  await rejects(web("create_cohort", owner, randomUUID(), model, 61, 2, 2, hash(randomUUID())), "TH422");
+  await rejects(web("create_cohort", owner, randomUUID(), model, 60, 2, 3, hash(randomUUID())), "TH422");
+  await rejects(web("create_cohort", owner, randomUUID(), "swift-flash-next", 60, 2, 2, hash(randomUUID())), "TH422");
+
+  const cohort = await create();
+  const { id, invitation } = cohort;
+  assert.equal((await web("create_cohort", owner, id, model, 60, 2, 2, invitation)).id, id);
+  assert.equal(await web("cohort_status", "outside-organizer", id), null);
+  assert.deepEqual(await web("list_cohorts", "outside-organizer"), []);
+  assert.equal((await web("list_cohorts", owner))[0].id, id);
+  assert.equal(await web("invite_status", hash("unknown")), null);
+  await rejects(query("web", "SELECT * FROM tabehodai_cohort.members"), "42501");
+  await rejects(query("worker", "SELECT * FROM tabehodai_cohort.jobs"), "42501");
+  await rejects(worker("cohort_status", owner, id), "42501");
+  await rejects(web("claim_job", "unauthorized", 60), "42501");
+
+  const alpha = address(" Alpha@Example.test ");
+  const duplicate = address("ALPHA@example.test");
+  await join(cohort, alpha, duplicate);
+  assert.equal((await web("member_status", alpha.receipt)).joinedCount, 1);
+  assert.equal(await web("member_status", duplicate.receipt), null);
+  assert.equal(await web("confirm_contact", alpha.verification), null);
+  assert.equal("members" in await web("invite_status", invitation), false);
+  assert.equal("email" in await web("member_status", alpha.receipt), false);
+
+  await join(cohort, ...Array.from({ length: 7 }, (_, n) => address(`fixture-${n}@example.test`)));
+  await rejects(web("join_cohort", invitation, "extra@example.test", hash(randomUUID())), "TH409");
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs WHERE kind = 'confirm'"), "8");
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs WHERE kind = 'activate'"), "0");
+
+  await query(null, "UPDATE tabehodai_cohort.cohorts SET join_expires_at = now() - interval '1 minute'");
+  assert.equal(await web("invite_status", invitation), null);
+  await rejects(web("join_cohort", invitation, "extra@example.test", hash(randomUUID())), "TH410");
+  assert.equal((await web("join_cohort", invitation, alpha.email, alpha.receipt)).joinedCount, 8);
+  assert.equal(await take(), null);
+
+  await setup();
+  const expired = await create({ seats: 1 });
+  const late = address("late@example.test");
+  await join(expired, late);
+  await verificationJobs(late);
+  await query(null, "UPDATE tabehodai_cohort.jobs SET valid_until = now() - interval '1 minute'");
+  assert.equal(await web("confirm_contact", late.verification), null);
+  assert.equal((await web("member_status", late.receipt)).confirmedAt, null);
+});
+
+test("concurrent verified contacts create one activation and credentials are spent once", async () => {
+  await setup();
+  const cohort = await create();
+  const alpha = address("alpha@example.test");
+  const bravo = address("bravo@example.test");
+  const charlie = address("charlie@example.test");
+  await join(cohort, alpha, bravo, charlie);
+  await verificationJobs(alpha, bravo, charlie);
+  await web("confirm_contact", alpha.verification);
+
+  // Hold the cohort row while each connection starts the last-seat request.
+  const raceLock = command("psql", [...args, "-c", `BEGIN;
+    SELECT id FROM tabehodai_cohort.cohorts WHERE id = ${literal(cohort.id)} FOR UPDATE;
+    SELECT pg_sleep(0.2);
+    COMMIT;`]);
+  const race = await Promise.allSettled([web("confirm_contact", bravo.verification), web("confirm_contact", charlie.verification)]);
+  await raceLock;
+  const [winner] = race.flatMap((outcome, index) => outcome.status === "fulfilled" ? [index ? charlie : bravo] : []);
+  assert.ok(winner);
+  assert.equal(race.filter((outcome) => outcome.status === "fulfilled").length, 1);
+  assert.match(race.find((outcome) => outcome.status === "rejected").reason.stderr, /TH410/);
+  assert.equal((await web("confirm_contact", winner.verification)).state, "queued");
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs WHERE kind = 'activate'"), "1");
+
+  const jobs = await Promise.all([take("worker-one"), take("worker-two")]);
+  assert.equal(jobs.filter(Boolean).length, 1);
+  let [activation] = jobs.filter(Boolean);
+  assert.equal(activation.kind, "activate");
+  assert.equal(activation.activationJobId, activation.id);
+  assert.deepEqual(new Set(activation.members.map((m) => m.id)), new Set([alpha.id, winner.id]));
+  assert.equal(await worker("record_activation_submission", activation.id, activation.leaseToken, allowanceId), true);
+  assert.equal(await worker("record_activation_submission", activation.id, activation.leaseToken, allowanceId), false);
+  assert.equal(activation.cohort.ownerId, owner);
+  const short = new Date(Date.now() + 60_000).toISOString();
+  const adequate = new Date(Date.now() + 600_000).toISOString();
+  const probe = (job, podId, runnerExpiresAt = adequate) =>
+    worker("record_activation_probe", job.id, job.leaseToken, podId, runnerExpiresAt, 5);
+  await rejects(probe(activation, "fixture-pod", short), "TH422");
+  const frozen = await probe(activation, "fixture-pod");
+  assert.equal(frozen.podId, "fixture-pod");
+  assert.ok(Date.parse(frozen.accessUntil) > Date.now());
+  assert.equal(await probe(activation, "second-pod"), null);
+
+  // Provisioning may resume under a different worker lease. Neither its
+  // recovery nor a second probe on the same pod can extend the key deadline.
+  const original = activation;
+  await query(null, `UPDATE tabehodai_cohort.jobs SET lease_until = now() - interval '1 second'
+    WHERE id = ${literal(original.id)}`);
+  activation = await take("replacement");
+  assert.equal(activation.probePodId, frozen.podId);
+  assert.equal(activation.probeAccessUntil, frozen.accessUntil);
+  assert.equal(await probe(original, frozen.podId), null);
+  assert.deepEqual(await probe(activation, frozen.podId), frozen);
+
+  const ready = [alpha, winner].map((p) => {
+    p.key = "sk-fixture-" + randomUUID();
+    return {
+      memberId: p.id, claimHash: p.claim,
+      credential: sealCredential(wrappingKey, { cohortId: cohort.id, memberId: p.id, key: p.key }),
+    };
+  });
+
+  await rejects(worker("complete_activation", activation.id, activation.leaseToken, JSON.stringify(ready), short, 5), "TH422");
+  await rejects(worker("complete_activation", activation.id, activation.leaseToken, JSON.stringify(ready.slice(0, 1)), adequate, 5), "TH400");
+  assert.equal(await worker("complete_activation", activation.id, activation.leaseToken, JSON.stringify(ready), adequate, 5), true);
+  assert.equal(await worker("complete_activation", activation.id, activation.leaseToken, JSON.stringify(ready), adequate, 5), false);
+  const status = await web("cohort_status", owner, cohort.id);
+  assert.equal(status.expiresAt, frozen.accessUntil);
+  assert.equal(Date.parse(status.expiresAt) - Date.parse(status.startsAt), 60_000);
+  assert.equal(status.confirmedCount, 2);
+  assert.equal(status.members.length, 3);
+  assert.equal(status.state, "active");
+  assert.equal(await web("redeem_claim", hash("invalid")), null);
+
+  // A web handler can roll back consumption when the envelope key is unavailable.
+  const rollback = await query("web", `BEGIN; ${call("redeem_claim", alpha.claim)}; ROLLBACK;`);
+  assert.throws(() => openCredential("ef".repeat(32), JSON.parse(rollback)), /Unable to open/);
+  const redemptions = await Promise.all([web("redeem_claim", alpha.claim), web("redeem_claim", alpha.claim)]);
+  assert.equal(redemptions.filter(Boolean).length, 1);
+  const [redemption] = redemptions.filter(Boolean);
+  assert.equal(redemption.model, model);
+  assert.equal(openCredential(wrappingKey, redemption), alpha.key);
+  assert.throws(() => openCredential(wrappingKey, { ...redemption, memberId: winner.id }), /Unable to open/);
+  assert.ok((await web("member_status", alpha.receipt)).claimedAt);
+
+  const notify = await take();
+  assert.equal(notify.kind, "notify");
+  assert.equal(notify.expiresAt, status.expiresAt);
+  assert.equal(notify.validUntil, status.expiresAt);
+  assert.equal(await worker("retry_job", notify.id, notify.leaseToken, "smtp_unavailable", 0), true);
+  assert.equal(await worker("complete_job", notify.id, notify.leaseToken), false);
+  const notices = [await take(), await take()];
+  assert.equal(notices.filter((n) => n.id === notify.id)[0].attempt, 2);
+  for (const notice of notices) {
+    assert.equal(await worker("complete_job", notice.id, notice.leaseToken), true);
+  }
+  assert.equal((await web("member_status", alpha.receipt)).deliveryState, "sent");
+
+  await query(null, `UPDATE tabehodai_cohort.cohorts SET expires_at = now() - interval '1 second';
+    UPDATE tabehodai_cohort.jobs SET available_at = now() - interval '1 second' WHERE kind = 'teardown'`);
+  assert.equal(await web("redeem_claim", winner.claim), null);
+  const teardown = await take();
+  assert.equal(teardown.kind, "teardown");
+  assert.equal(teardown.activationJobId, activation.id);
+  assert.equal(await worker("complete_job", teardown.id, teardown.leaseToken), true);
+  assert.equal((await web("cohort_status", owner, cohort.id)).state, "ended");
+  assert.equal(await query(null, "SELECT count(credential) + count(claim_hash) FROM tabehodai_cohort.members"), "0");
+  assert.equal(await take(), null);
+});
+
+test("an elapsed probe deadline cannot be extended or publish ready access", async () => {
+  await setup();
+  const { id: cohortId, participant } = await queueOne();
+  const activation = await take();
+  const { id, leaseToken } = activation;
+  const runnerExpiry = new Date(Date.now() + 600_000).toISOString();
+  assert.equal(await worker("record_activation_submission", id, leaseToken, allowanceId), true);
+  assert.ok(await worker("record_activation_probe", id, leaseToken, "fixture-pod", runnerExpiry, 5));
+  await query(null, `UPDATE tabehodai_cohort.jobs SET probe_access_until = now() - interval '1 second'
+    WHERE id = ${literal(id)}`);
+
+  const ready = [{
+    memberId: participant.id, claimHash: participant.claim,
+    credential: sealCredential(wrappingKey, { cohortId, memberId: participant.id, key: "sk-fixture" }),
+  }];
+  assert.equal(await worker("record_activation_probe", id, leaseToken, "fixture-pod", runnerExpiry, 5), null);
+  assert.equal(await worker("complete_activation", id, leaseToken, JSON.stringify(ready), runnerExpiry, 5), false);
+  assert.equal(await web("redeem_claim", participant.claim), null);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs WHERE kind = 'notify'"), "0");
+
+  assert.equal(await worker("fail_activation", id, leaseToken, "access_window_elapsed"), true);
+  assert.equal((await take()).kind, "teardown");
+});
+
+test("ambiguous launch and expired leases retain one capacity owner through teardown", async () => {
+  await setup();
+  const alpha = await queueOne();
+  const launch = await take();
+  assert.equal(launch.cohort.id, alpha.id);
+  assert.equal(await worker("record_activation_submission", launch.id, launch.leaseToken, allowanceId), true);
+  assert.equal(await worker("renew_lease", launch.id, launch.leaseToken, 60), true);
+
+  const bravo = await queueOne();
+  assert.equal(await take(), null);
+  await query(null, `UPDATE tabehodai_cohort.jobs SET lease_until = now() - interval '1 second'
+    WHERE id = ${literal(launch.id)}`);
+  assert.equal(await worker("renew_lease", launch.id, launch.leaseToken, 60), false);
+
+  const recovered = await take("replacement-worker");
+  assert.equal(recovered.id, launch.id);
+  assert.equal(recovered.attempt, 2);
+  assert.notEqual(recovered.leaseToken, launch.leaseToken);
+  assert.ok(recovered.submittedAt);
+  assert.equal(recovered.runnerAllowanceId, allowanceId);
+  assert.equal(await worker("fail_activation", launch.id, launch.leaseToken, "stale_worker"), false);
+  assert.equal(await worker("quarantine_job", recovered.id, recovered.leaseToken, "runner_ambiguous"), true);
+  assert.equal((await web("cohort_status", owner, alpha.id)).attentionCode, "runner_ambiguous");
+  assert.equal(await take(), null);
+  assert.equal(await worker("resume_job", recovered.id), true);
+
+  const resumed = await take();
+  assert.equal(resumed.id, launch.id);
+  assert.equal(await worker("fail_activation", resumed.id, resumed.leaseToken, "runner_failed"), true);
+  assert.equal((await web("cohort_status", owner, alpha.id)).state, "ending");
+  const teardown = await take();
+  assert.equal(teardown.kind, "teardown");
+  assert.equal(teardown.activationJobId, launch.id);
+  assert.equal(teardown.runnerAllowanceId, allowanceId);
+  assert.equal(teardown.members[0].id, alpha.participant.id);
+  assert.equal(await worker("retry_job", teardown.id, teardown.leaseToken, "runner_not_down", 60), true);
+  assert.equal(await take(), null);
+
+  await query(null, `UPDATE tabehodai_cohort.jobs SET available_at = now() - interval '1 second'
+    WHERE id = ${literal(teardown.id)}`);
+  const retriedTeardown = await take();
+  assert.equal(retriedTeardown.id, teardown.id);
+  assert.equal(retriedTeardown.attempt, 2);
+  assert.equal(await worker("complete_job", retriedTeardown.id, retriedTeardown.leaseToken), true);
+  assert.equal((await web("cohort_status", owner, alpha.id)).state, "failed");
+
+  const next = await take();
+  assert.equal(next.cohort.id, bravo.id);
+  assert.equal(await worker("fail_activation", next.id, next.leaseToken, "runner_not_configured"), true);
+  assert.equal((await web("cohort_status", owner, bravo.id)).state, "failed");
+  assert.equal(await take(), null);
+});
+
+test("a lease that expires while waiting on a row lock cannot be renewed", async () => {
+  await setup();
+  await queueOne();
+  const job = await take("original-worker", 8);
+  const lockedJob = `FROM tabehodai_cohort.jobs WHERE id = ${literal(job.id)}`;
+  const deadline = await query(null, `SELECT lease_until ${lockedJob}`);
+  const lock = command("psql", [...args,
+    "-c", "BEGIN",
+    "-c", `SELECT id ${lockedJob} FOR UPDATE`,
+    "-c", `SELECT pg_sleep_until(lease_until + interval '100 milliseconds') ${lockedJob}`,
+    "-c", "COMMIT",
+  ]);
+
+  await Promise.race([
+    once(lock.child.stdout, "data"),
+    lock.then(() => assert.fail("The row lock was released before the request started")),
+  ]);
+  const renewal = await query("worker", `
+    WITH request AS MATERIALIZED (SELECT clock_timestamp() AS started)
+    SELECT json_build_object('started', started, 'renewed',
+      tabehodai_cohort.renew_lease(${literal(job.id)}, ${literal(job.leaseToken)}, 60))
+    FROM request`);
+  await lock;
+
+  const result = JSON.parse(renewal);
+  assert.ok(Date.parse(result.started) < Date.parse(deadline), "the request started during the original lease");
+  assert.equal(result.renewed, false);
+  const recovered = await take("replacement-worker");
+  assert.equal(recovered.id, job.id);
+  assert.notEqual(recovered.leaseToken, job.leaseToken);
+});
+
+test("verification delivery retries have a fixed ceiling", async () => {
+  await setup();
+  const cohort = await create({ seats: 1 });
+  const p = address("bounded@example.test");
+  await join(cohort, p);
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const mail = await take();
+    assert.equal(mail.attempt, attempt);
+    assert.equal(await worker("record_verification_hash", mail.id, mail.leaseToken, p.verification), true);
+    assert.equal(await worker("retry_job", mail.id, mail.leaseToken, "smtp_unavailable", 0), true);
+  }
+  const heldId = await query(null, "SELECT id FROM tabehodai_cohort.jobs WHERE hold_at IS NOT NULL");
+  assert.equal((await web("cohort_status", owner, cohort.id)).attentionCode, "smtp_unavailable");
+  assert.equal(await worker("resume_job", heldId), false);
+  await join(cohort, p, { ...p, receipt: hash(randomUUID()) });
+  assert.equal(await take(), null);
+});

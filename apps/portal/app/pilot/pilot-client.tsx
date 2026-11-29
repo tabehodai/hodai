@@ -1,0 +1,192 @@
+"use client";
+
+import { useEffect, useState, type ReactNode } from "react";
+
+import type { CohortState, Invite, Member } from "../../lib/cohort-pilot";
+
+export class PilotError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
+
+export async function pilotAction<T>(action: string, data: Record<string, unknown> = {}): Promise<T> {
+  const response = await fetch("/api/pilot", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...data, action }),
+    cache: "no-store",
+  });
+  const result = await response.json();
+  if (!response.ok) throw new PilotError(result.error, response.status);
+  return result;
+}
+
+export function problem(error: unknown) {
+  return error instanceof PilotError ? error.message : "The pilot is temporarily unavailable. Try again shortly.";
+}
+
+type LinkToken = { token: string | null; generation: number };
+
+export function useLinkToken(field: "invite" | "confirm" | "claim") {
+  const [link, setLink] = useState<LinkToken>();
+
+  useEffect(() => {
+    function readFragment() {
+      const fragment = window.location.hash;
+      if (!fragment) {
+        setLink((previous) => previous ?? { token: null, generation: 0 });
+        return;
+      }
+
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+      const value = new URLSearchParams(fragment.slice(1)).get(field);
+      const token = value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+      setLink((previous) => ({ token, generation: (previous?.generation ?? 0) + 1 }));
+    }
+
+    readFragment();
+    window.addEventListener("hashchange", readFragment);
+    return () => window.removeEventListener("hashchange", readFragment);
+  }, [field]);
+
+  return link;
+}
+
+export function Intro({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <div className="intro pilot-intro">
+      <h1 aria-live="polite">{title}</h1>
+      {children && <p>{children}</p>}
+    </div>
+  );
+}
+
+export function durationLabel(seconds: number) {
+  const [amount, unit] = seconds % 3600 === 0 ? [seconds / 3600, "hour"]
+    : seconds % 60 === 0 ? [seconds / 60, "minute"] : [seconds, "second"];
+  return `${amount} ${unit}${amount === 1 ? "" : "s"}`;
+}
+
+export function DateTime({ value }: { value: string }) {
+  return (
+    <time dateTime={value}>
+      {new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+    </time>
+  );
+}
+
+const statusLabels: Record<CohortState, { label: string; className?: string }> = {
+  open: { label: "Waiting for confirmations" },
+  queued: { label: "Waiting for capacity" },
+  starting: { label: "Starting" },
+  active: { label: "Ready", className: "serving" },
+  ending: { label: "Ending" },
+  ended: { label: "Ended" },
+  failed: { label: "Unavailable", className: "offline" },
+};
+
+type SignupWindow = Pick<Invite, "state" | "joinExpiresAt">;
+type AccessWindow = Pick<Invite, "state" | "expiresAt">;
+
+export function canJoin(cohort: SignupWindow) {
+  return cohort.state === "open" && Date.parse(cohort.joinExpiresAt) > Date.now();
+}
+
+function accessExpired(cohort: AccessWindow) {
+  return cohort.state === "active" && Boolean(cohort.expiresAt && Date.parse(cohort.expiresAt) <= Date.now());
+}
+
+export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow }) {
+  const { label, className } = cohort.state === "open" && !canJoin(cohort)
+    ? { label: "Signup closed", className: "unknown" }
+    : statusLabels[accessExpired(cohort) ? "ending" : cohort.state];
+  return <span className={`status ${className ?? "unknown"}`}>{label}</span>;
+}
+
+export function CohortFacts({ cohort }: { cohort: Omit<Invite, "id"> }) {
+  return (
+    <dl className="pilot-facts">
+      <div><dt>Model</dt><dd><code>{cohort.model}</code></dd></div>
+      <div><dt>Duration</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
+      <div><dt>Seats</dt><dd>{cohort.confirmedCount} of {cohort.memberCount} confirmed</dd></div>
+      <div><dt>Concurrent requests</dt><dd>{cohort.concurrency}</dd></div>
+      {cohort.state === "open" && (
+        <div><dt>{canJoin(cohort) ? "Signup closes" : "Signup closed"}</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
+      )}
+      {cohort.expiresAt && (
+        <div><dt>Access ends</dt><dd><DateTime value={cohort.expiresAt} /></dd></div>
+      )}
+    </dl>
+  );
+}
+
+export function CopyValue({ label, value }: { label: string; value: string }) {
+  const [feedback, setFeedback] = useState("");
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setFeedback(label + " copied.");
+    } catch {
+      setFeedback("Select the value and copy it.");
+    }
+  }
+
+  return (
+    <div className="pilot-field">
+      <label>
+        {label}
+        <input
+          aria-label={label}
+          className="pilot-code-field"
+          value={value}
+          readOnly
+          autoComplete="off"
+          spellCheck={false}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+      </label>
+      <button className="secondary pilot-copy" type="button" onClick={copy}>Copy {label.toLowerCase()}</button>
+      <span className="small" role="status">{feedback}</span>
+    </div>
+  );
+}
+
+function memberLabel(member: Member) {
+  if (member.state === "ended" || accessExpired(member)) return "This cohort has ended";
+  if (member.state === "failed") return "This cohort is unavailable";
+  if (member.state === "ending") return "This cohort is ending";
+  if (member.state === "open" && !canJoin(member)) return "Signups are closed";
+  if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
+  if (member.state === "active") return "Access is ready";
+  if (!member.confirmedAt && member.state !== "open") return "Signups are closed";
+  if (!member.confirmedAt) return "Check your email to confirm";
+  return statusLabels[member.state].label;
+}
+
+function memberDetail(member: Member) {
+  if (accessExpired(member) || (member.state === "open" && !canJoin(member))) return null;
+  if (!member.confirmedAt && member.state === "open") return "Open the confirmation link in your email to claim a seat. Pending signups don’t hold a seat.";
+  if (member.state === "open") return "Your email is confirmed. The cohort moves forward when all seats are confirmed.";
+  if (member.state === "queued" || member.state === "starting") {
+    return member.confirmedAt ? "We’ll email your private key link when access is ready." : "All seats have been confirmed.";
+  }
+  if (member.state !== "active" || !member.confirmedAt) return null;
+  if (member.claimedAt) return "Your private key link has been used.";
+  if (member.deliveryState === "needs_attention") return "Your key email could not be sent. Contact your organizer.";
+  return member.deliveryState === "sent" ? "Open the private key link in your email." : "Your private key link will arrive by email.";
+}
+
+export function MemberView({ member, children }: { member: Member; children?: ReactNode }) {
+  const detail = memberDetail(member);
+  return (
+    <>
+      <Intro title={memberLabel(member)}>{detail}</Intro>
+      <section className="panel pilot-card" aria-label="Cohort status">
+        <CohortFacts cohort={member} />
+        {children}
+      </section>
+    </>
+  );
+}

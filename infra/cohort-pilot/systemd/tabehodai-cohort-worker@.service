@@ -1,0 +1,23 @@
+[Unit]
+Description=Tabehodai private cohort worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=%i
+WorkingDirectory=/opt/tabehodai
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/tabehodai-cohort/worker.env
+ExecStart=/usr/bin/env node control/worker/run.mjs
+# The installed key wrapper needs sudo -n and the worker's private home.
+ProtectSystem=full
+PrivateTmp=yes
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=3min
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

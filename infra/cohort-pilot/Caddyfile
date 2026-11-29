@@ -1,0 +1,56 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+(pilot_web) {
+	reverse_proxy http://127.0.0.1:18300 {
+		header_up X-Forwarded-Proto https
+		transport http {
+			response_header_timeout 30s
+		}
+	}
+}
+
+http://{$TABEHODAI_PILOT_HOST:pilot.example.org}:18308 {
+	bind 127.0.0.1
+
+	@assets {
+		method GET HEAD
+		path /_next/static/*
+	}
+	handle @assets {
+		import pilot_web
+	}
+
+	@pages {
+		method GET HEAD
+		path / /pilot /pilot/join /pilot/confirm /pilot/access /pilot/status/*
+	}
+	handle @pages {
+		header >Cache-Control "private, no-store"
+		import pilot_web
+	}
+
+	@actions {
+		method POST
+		path /api/member /api/pilot
+	}
+	handle @actions {
+		request_body {
+			max_size 16384
+		}
+		header >Cache-Control "private, no-store"
+		import pilot_web
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+http://:18308 {
+	bind 127.0.0.1
+	respond 404
+}
