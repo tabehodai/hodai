@@ -279,3 +279,30 @@ export async function startSmtp(t, directory) {
   const port = await listen(server, t);
   return { host: HOST, port, cert, messages };
 }
+
+export function mailLink(smtp, recipient, origin, kind) {
+  const fragmentName = kind === "access" ? "claim" : kind;
+  const prefix = `${origin}/${kind}#${fragmentName}=`;
+  const links = smtp.messages.filter((mail) => mail.recipient === recipient).flatMap(({ text }) => {
+    const separator = text.indexOf("\r\n\r\n");
+    const header = text.slice(0, separator);
+    let body = text.slice(separator + 4);
+    if (/^Content-Transfer-Encoding: quoted-printable$/mi.test(header)) {
+      body = body.replace(/=\r\n/g, "").replace(/=([\dA-F]{2})/g, (_, byte) => String.fromCharCode(parseInt(byte, 16)));
+    }
+    assert.ok(!/sk-[\w-]{20,}/.test(body), "SMTP message contains no API key");
+    return body.split(/\s+/).filter((word) => word.startsWith(prefix));
+  });
+  assert.equal(links.length, 1, `One ${kind} message reaches each address`);
+  return links[0];
+}
+
+export async function clickAndReceive(page, button, expected = 200, action) {
+  const [response] = await Promise.all([
+    page.waitForResponse((entry) => entry.url().endsWith("/api/pilot") && entry.request().method() === "POST"
+      && (!action || entry.request().postDataJSON()?.action === action)),
+    page.getByRole("button", { name: button, exact: true }).click(),
+  ]);
+  if (typeof expected === "number") assert.equal(response.status(), expected, `${button} HTTP status`);
+  return response;
+}

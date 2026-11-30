@@ -54,6 +54,7 @@ function setup() {
              tabehodai_cohort.cohort_peak_plans, tabehodai_cohort.cohort_peak_windows, tabehodai_cohort.cohort_peak_votes,
              tabehodai_cohort.cohort_commitment_plans, tabehodai_cohort.cohort_commitment_tiers,
              tabehodai_cohort.cohort_commitment_requests, tabehodai_cohort.cohort_commitment_enrollments,
+             tabehodai_cohort.cohort_commitment_service,
              tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
@@ -371,6 +372,119 @@ test("authored tiers enroll more than 50 friends and serialize each last spot", 
   const quote = (await quoteRunpod())[4];
   const stripe = await web("create_stripe_test_cohort", owner, randomUUID(), model, 3600, 4, 4, hash("stripe-commitment"), quote.id);
   await rejects(web("publish_commitment_plan", owner, stripe.id, plan), "TH404");
+});
+
+test("sponsored authored tiers require consent and exact funding, lease and capacity approval", async () => {
+  await setup();
+  const id = randomUUID();
+  const invite = hash(randomUUID());
+  const verificationUntil = new Date(Date.now() + 600_000).toISOString();
+  const allocated = address("allocated@example.test");
+  const waiting = address("waiting@example.test");
+  const duplicate = address("ALLOCATED@example.test");
+  const neverOptedIn = address("declined@example.test");
+  await web("create_recruiting_cohort", owner, id, model, 3600, 4, 4, invite);
+  const { commitmentPlan: { planId } } = await web("publish_commitment_plan", owner, id, JSON.stringify([
+    { name: "Flexible", spots: 2, offPeakConcurrentRequests: 2, peakConcurrentRequests: 2, peakWindowIds: [] },
+  ]));
+  for (const candidate of [allocated, neverOptedIn, waiting, duplicate]) {
+    await web("join_cohort", invite, candidate.email, candidate.receipt, planId, 1);
+  }
+  assert.equal(await rpc("owner", "prepare_commitment_service", owner, id, planId, verificationUntil), false);
+  await query(null, `UPDATE tabehodai_cohort.cohorts SET join_expires_at = now() - interval '1 minute' WHERE id = '${id}'`);
+  await rejects(web("prepare_commitment_service", owner, id, planId, verificationUntil), "42501");
+  await rejects(worker("verified_commitment_candidate", owner, id, planId), "42501");
+  assert.equal(await rpc("owner", "prepare_commitment_service", "another-owner", id, planId, verificationUntil), false);
+  assert.equal(await rpc("owner", "prepare_commitment_service", owner, id, planId, verificationUntil), true);
+  assert.equal(await rpc("owner", "prepare_commitment_service", owner, id, planId, verificationUntil), true);
+  assert.equal(await rpc("owner", "verified_commitment_candidate", owner, id, planId), null);
+  assert.equal(await worker("claim_job", "authored-worker", 60, "true"), null);
+  assert.equal(await web("request_commitment_confirmation", id, neverOptedIn.verification), false);
+  for (const candidate of [allocated, waiting, duplicate, allocated]) {
+    assert.equal(await web("request_commitment_confirmation", id, candidate.receipt), true);
+    assert.equal(Date.parse((await web("member_status", candidate.receipt)).tierVerificationUntil), Date.parse(verificationUntil));
+  }
+  assert.equal(await take(), null);
+  const confirmation = await worker("claim_job", "authored-worker", 60, "true");
+  assert.equal(confirmation.tierConfirmation, true);
+  assert.deepEqual(confirmation.members.map(({ email }) => email), [allocated.email]);
+  assert.equal(await worker("record_verification_hash", confirmation.id, confirmation.leaseToken, allocated.verification), true);
+  assert.equal(await worker("complete_job", confirmation.id, confirmation.leaseToken), true);
+  const consent = await web("confirm_contact", allocated.verification);
+  assert.ok(consent.confirmedAt);
+  assert.equal(consent.fundingApproved, false);
+  assert.equal(await query(null, `SELECT count(confirmed_at) FROM tabehodai_cohort.members WHERE cohort_id = '${id}'`), "0");
+  assert.equal(await web("confirm_contact", waiting.verification), null);
+  assert.deepEqual(await web("confirm_contact", allocated.verification), consent);
+  assert.equal((await web("member_status", waiting.receipt)).confirmedCount, 0);
+  assert.equal(await worker("claim_job", "authored-worker", 60, "true"), null);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.capacity WHERE cohort_id IS NOT NULL"), "0");
+  await query(null, `UPDATE tabehodai_cohort.cohort_commitment_service
+    SET verification_until = clock_timestamp()
+    WHERE cohort_id = '${id}'`);
+  const candidate = await rpc("owner", "verified_commitment_candidate", owner, id, planId);
+  assert.deepEqual(candidate.enrollments, [{ memberId: confirmation.members[0].id, tierId: 1 }]);
+  assert.equal(candidate.plan.planId, planId);
+  assert.equal(candidate.owner, owner);
+  assert.ok(!JSON.stringify(candidate).includes(allocated.email));
+  assert.equal(await web("request_commitment_confirmation", id, allocated.receipt), false);
+
+  const approval = {
+    schemaVersion: 1,
+    ...candidate,
+    allowanceId,
+    podId: "gpu-cohort-swift-tier-fixture",
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    capacity: { maxConcurrentRequests: 4, manifestSha256: hash("manifest"), evidenceSha256: hash("evidence") },
+  };
+  const accessUntil = new Date(Date.now() + 60_000).toISOString();
+  const approve = (policy) => rpc("owner", "approve_commitment_service", owner, id, JSON.stringify(policy), accessUntil, "fixture/sponsor");
+  await rejects(worker("approve_commitment_service", owner, id, JSON.stringify(approval), accessUntil, "fixture/sponsor"), "42501");
+  await rejects(web("revoke_commitment_service", owner, id), "42501");
+  assert.equal(await approve({ ...approval, enrollments: [...approval.enrollments, { memberId: randomUUID(), tierId: 1 }] }), false);
+  assert.equal(await approve({ ...approval, capacity: { ...approval.capacity, maxConcurrentRequests: 3 } }), false);
+  assert.equal(await approve({ ...approval, requestId: randomUUID() }), false);
+  assert.equal(await approve({ ...approval, expiresAt: approval.expiresAt.slice(0, -1) }), false);
+  assert.equal(await approve(approval), true);
+  assert.equal(await approve(approval), true);
+  assert.equal(await approve({ ...approval, podId: "gpu-cohort-swift-another" }), false);
+  assert.equal(await take(), null);
+  assert.equal(await worker("claim_job", "authored-worker", 60, "false"), null);
+  const activation = await worker("claim_job", "authored-worker", 60, "true");
+  const memberId = confirmation.members[0].id;
+  assert.equal(activation.kind, "activate");
+  assert.deepEqual(activation.commitment.approval, approval);
+  assert.deepEqual(activation.members, [{ id: memberId, email: allocated.email, tierId: 1 }]);
+  assert.equal(await worker("record_activation_submission", activation.id, activation.leaseToken, allowanceId), false);
+  assert.equal(await worker("record_activation_probe", activation.id, activation.leaseToken, approval.podId, approval.expiresAt, 1), null);
+  const sealed = sealCredential(wrappingKey, { cohortId: id, memberId, key: "sk-authored-fixture" });
+  const credential = { memberId, credential: sealed, claimHash: allocated.claim };
+  const complete = (items, expiry = approval.expiresAt) => worker("complete_activation", activation.id, activation.leaseToken,
+    JSON.stringify(items), expiry, 1);
+  assert.equal(await web("redeem_claim", allocated.claim), null);
+  await rejects(complete([{ ...credential, memberId: randomUUID() }]), "TH400");
+  await rejects(complete([credential], new Date(Date.now() + 300_000).toISOString()), "TH422");
+  assert.equal(await complete([credential]), true);
+  assert.equal(await complete([credential]), false);
+  assert.equal((await web("member_status", allocated.receipt)).tierServiceState, "active");
+  assert.equal((await web("member_status", waiting.receipt)).tierServiceState, undefined);
+  assert.equal(await take(), null);
+  const notify = await worker("claim_job", "authored-worker", 60, "true");
+  assert.deepEqual(notify.members, [{ id: memberId, email: allocated.email, tierId: 1 }]);
+  assert.equal(await worker("complete_job", notify.id, notify.leaseToken), true);
+  const redeemed = await Promise.all([web("redeem_claim", allocated.claim), web("redeem_claim", allocated.claim)]);
+  assert.equal(redeemed.filter(Boolean).length, 1);
+  assert.equal(openCredential(wrappingKey, redeemed.find(Boolean)), "sk-authored-fixture");
+  assert.equal(await rpc("owner", "revoke_commitment_service", owner, id), true);
+  assert.equal(await rpc("owner", "revoke_commitment_service", owner, id), true);
+  assert.equal(await take(), null);
+  const cleanup = await worker("claim_job", "authored-worker", 60, "false");
+  assert.equal(cleanup.kind, "teardown");
+  assert.deepEqual(cleanup.commitment.approval, approval);
+  assert.equal(await worker("complete_job", cleanup.id, cleanup.leaseToken), true);
+  assert.equal((await web("member_status", allocated.receipt)).tierServiceState, "ended");
+  assert.equal(await web("redeem_claim", allocated.claim), null);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.capacity WHERE cohort_id IS NOT NULL"), "0");
 });
 
 test("rolling back to an earlier cohort writer preserves configured pilot funding", async () => {

@@ -159,3 +159,30 @@ test("mailer passes private content through stdin and command errors omit child 
     (error) => error.message === "operator command failed" && !JSON.stringify(error).includes("sensitive"),
   );
 });
+
+test("authored gateway operations bind a private file to an approved member UUID", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tabehodai-tier-worker-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const key = "sk-" + "k".repeat(24);
+  const memberId = "d0000000-0000-4000-9000-000000000002";
+  const approval = { requestId: identity.requestId, expiresAt: "2026-11-29T00:00:00+00:00",
+    enrollments: [{ memberId, tierId: 1 }] };
+  const expiresAt = "2026-11-28T23:00:00.000Z";
+  const calls = [];
+  const gateway = createGateway({
+    keyCli: "local-gateway-fixture",
+    keyDirectory: directory,
+    async command(binary, args, { input }) { calls.push([binary, ...args, input]); },
+  });
+  await writeFile(join(directory, `tier-${identity.requestId}-${memberId}.env`), `TABEHOD_API_KEY=${key}\n`, { mode: 0o600 });
+  assert.equal(await gateway.ensureTierKey(approval, memberId, expiresAt), key);
+  await gateway.revokeTierKey(identity.requestId, memberId);
+  await assert.rejects(gateway.ensureTierKey(approval, identity.allowanceId, expiresAt), /approval does not match/);
+  await assert.rejects(gateway.ensureTierKey(approval, memberId, "2026-11-29T00:00:00.001Z"), /approval does not match/);
+  await assert.rejects(gateway.revokeTierKey(identity.requestId, "../owner"), /invalid cohort tier identity/);
+  assert.deepEqual(calls, [
+    ["local-gateway-fixture", "ensure-cohort-tier", identity.requestId, memberId,
+      "--expires-at", expiresAt, JSON.stringify(approval)],
+    ["local-gateway-fixture", "revoke-cohort-tier", identity.requestId, memberId, undefined],
+  ]);
+});

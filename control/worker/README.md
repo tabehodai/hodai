@@ -44,6 +44,7 @@ allowance, the gateway, and SMTP delivery require separate verification.
 | `TABEHODAI_PILOT_OWNER` | Trusted organizer slug for this operator allowance |
 | `TABEHODAI_PILOT_ALLOWANCE_ID` | UUID of the operator's one-use runner allowance |
 | `TABEHODAI_PILOT_ALLOW_LAUNCH` | Set to `yes` to allow new rental requests. Confirmation, reconciliation, delivery and cleanup continue when launch is disabled. |
+| `TABEHODAI_PILOT_ALLOW_AUTHORED_SERVICE` | Set to `yes` for sponsored authored-tier confirmation, activation and delivery. Starts disabled. Revocation and cleanup continue even when disabled. Requires the matching protected runner publisher and tier key helper. |
 | `TABEHODAI_PILOT_MAXIMUM_HOURLY_USD` | Maximum allowance hourly rate in USD |
 | `TABEHODAI_PILOT_MAXIMUM_TOTAL_USD` | Maximum allowance total charge estimate in USD |
 | `TABEHODAI_PILOT_READINESS_TIMEOUT_SECONDS` | Time allowed from submission to verified readiness, 15–21600 seconds |
@@ -97,3 +98,11 @@ owned lease and revokes only the cohort's keys. It releases database
 capacity after both operations are confirmed. The runner independently
 enforces its fixed TTL if the worker is offline at expiry. Gateway
 authentication enforces the earlier member access deadline.
+
+For a sponsored authored tier, the worker checks the exact existing lease and
+calls the gateway helper for each verified UUID in the frozen roster. The
+helper independently verifies the protected publisher approval. Issuance can
+be retried for the same cohort and member IDs with the same deadline. The
+worker checks each key on the member ingress before committing its one-time
+delivery link. The worker revokes these keys at expiry or operator revocation.
+The sponsored lease remains under its existing owner and TTL.

@@ -130,6 +130,43 @@ test("addresses issued keys consistently using canonical RFC4648 base32 and sort
   assert.deepEqual(first.events, second.events);
 });
 
+test("a backed tier issues stable scoped keys without a new rental and cleans up only that roster", async () => {
+  const tierMembers = members.map((member, index) => ({ ...member, tierId: index + 1 }));
+  const approval = {
+    requestId: cohortId, owner: config.owner, allowanceId,
+    podId: ready.podId, expiresAt: ready.expiresAt,
+    enrollments: tierMembers.map(({ id: memberId, tierId }) => ({ memberId, tierId })),
+  };
+  const accessUntil = iso(600);
+  const { worker, events, setJob } = fixture({
+    config: { allowLaunch: false, allowAuthoredService: true },
+    job: { runnerAllowanceId: allowanceId, commitment: { approval, accessUntil }, members: tierMembers },
+    gateway: {
+      ensureTierKey: async (policy, memberId, expiry) => {
+        assert.equal(policy, approval);
+        assert.equal(expiry, accessUntil);
+        return "sk-fixture-" + memberId;
+      },
+      revokeTierKey: async (requestId, memberId) => events.push(["revoke-tier", requestId, memberId]),
+    },
+  });
+  assert.deepEqual(await worker.runOnce(), { kind: "activate", outcome: "active" });
+  assert.deepEqual(events.map(([name]) => name), ["status", "models", "models", "status", "active"]);
+  assert.deepEqual(events.at(-1)[3].map(({ memberId }) => memberId), tierMembers.map(({ id }) => id));
+  events.length = 0;
+  setJob({ kind: "teardown" });
+  assert.deepEqual(await worker.runOnce(), { kind: "teardown", outcome: "closed" });
+  assert.deepEqual(events, [...tierMembers.map(({ id }) => ["revoke-tier", cohortId, id]),
+    ["complete", "job-id", "lease-token"]]);
+
+  const wrongPod = fixture({
+    job: { runnerAllowanceId: allowanceId, commitment: { approval: { ...approval, podId: "replacement" }, accessUntil },
+      members: tierMembers },
+  });
+  assert.deepEqual(await wrongPod.worker.runOnce(), { kind: "activate", outcome: "retry" });
+  assert.deepEqual(wrongPod.events.map(([name]) => name), ["status", "retry"]);
+});
+
 test("lost submit reply can adopt the exact lease without another submit", async () => {
   let attempts = 0;
   const { worker, events } = fixture({

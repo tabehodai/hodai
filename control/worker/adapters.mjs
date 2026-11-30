@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const KEY_SLUG = /^p[a-z2-7]{26}-(?:[1-4]|s)$/;
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const KEY_FILE = /^TABEHOD_API_KEY=(sk-[A-Za-z0-9_-]{22,256})\n?$/;
 const RUNNER_STATES = new Set([
   "absent", "preparing", "provisioning", "ready", "expired", "closing", "closed", "failed",
@@ -135,21 +136,48 @@ async function gatewayJSON(url, key, timeout, body) {
 }
 
 export function createGateway({ apiOrigin, keyCli, keyDirectory, command = runCommand }) {
+  function keyDeadline(expiresAt) {
+    const deadline = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+    if (!Number.isFinite(deadline) || new Date(deadline).toISOString() !== expiresAt) {
+      throw new Error("invalid cohort key deadline");
+    }
+    return deadline;
+  }
+
   async function keyOperation(action, slug, options = []) {
     if (!KEY_SLUG.test(slug)) throw new Error("invalid cohort key slug");
     await command(keyCli, [action, slug, ...options], { timeout: 30_000, env: commandEnvironment() });
   }
+
+  async function tierKeyOperation(action, requestId, memberId, options = [], input) {
+    if (!UUID.test(requestId) || !UUID.test(memberId)) throw new Error("invalid cohort tier identity");
+    await command(keyCli, [action, requestId, memberId, ...options], {
+      input, timeout: 30_000, env: commandEnvironment(),
+    });
+  }
+
   return {
     async ensureKey(slug, expiresAt) {
-      const deadline = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
-      if (!Number.isFinite(deadline) || new Date(deadline).toISOString() !== expiresAt) {
-        throw new Error("invalid cohort key deadline");
-      }
+      keyDeadline(expiresAt);
       await keyOperation("ensure-cohort", slug, ["--expires-at", expiresAt]);
       return readKeyFile(join(keyDirectory, slug + ".env"));
     },
     async revoke(slug) {
       await keyOperation("revoke-cohort", slug);
+    },
+    async ensureTierKey(approval, memberId, expiresAt) {
+      const deadline = keyDeadline(expiresAt);
+      if (!(deadline <= Date.parse(approval.expiresAt))
+        || !approval.enrollments.some((member) => member.memberId === memberId)) {
+        throw new Error("approval does not match cohort tier key");
+      }
+      const input = JSON.stringify(approval);
+      if (Buffer.byteLength(input) > MAX_JSON_BYTES) throw new Error("cohort tier approval exceeded limit");
+      await tierKeyOperation("ensure-cohort-tier", approval.requestId, memberId, ["--expires-at", expiresAt], input);
+      return readKeyFile(join(keyDirectory, `tier-${approval.requestId}-${memberId}.env`));
+    },
+    async revokeTierKey(requestId, memberId) {
+      await tierKeyOperation("revoke-cohort-tier", requestId, memberId);
     },
     async models(key, model) {
       const result = await gatewayJSON(apiOrigin + "/v1/models", key, 10_000);

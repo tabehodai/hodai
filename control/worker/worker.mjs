@@ -245,6 +245,71 @@ export function createWorker({ store, runner, gateway, mail, sealCredential, con
     }
   }
 
+  async function activateCommitment(job) {
+    const { approval, accessUntil } = job.commitment;
+    const identity = ownership(job);
+    const deadline = Date.parse(accessUntil);
+    const grace = config.teardownGraceSeconds;
+    const membersById = new Map(job.members.map(({ id, tierId }) => [id, tierId]));
+    if (approval.requestId !== identity.requestId || approval.owner !== identity.owner
+      || approval.allowanceId !== identity.allowanceId || job.cohort.model !== PILOT_MODEL
+      || approval.enrollments.length === 0 || membersById.size !== approval.enrollments.length
+      || membersById.size !== job.members.length
+      || !approval.enrollments.every(({ memberId, tierId }) => membersById.get(memberId) === tierId)) {
+      return quarantine(job, "tier_scope_mismatch");
+    }
+    try {
+      if (!await renew(job)) return "released";
+      const lease = await runner.status(identity);
+      const leaseEnds = Date.parse(lease.expiresAt);
+      if (lease.state !== "ready" || lease.model !== job.cohort.model || lease.podId !== approval.podId
+        || Date.parse(approval.expiresAt) !== leaseEnds || leaseEnds < deadline + grace * 1000
+        || !Number.isFinite(lease.rateUsdHourly) || lease.rateUsdHourly <= 0
+        || lease.rateUsdHourly > config.maximumHourlyUsd
+        || !Number.isSafeInteger(lease.maxMembers) || approval.enrollments.length > lease.maxMembers
+        || now() >= deadline) {
+        return retry(job, "tier_lease_unverified");
+      }
+      const credentials = [];
+      for (const { memberId } of approval.enrollments) {
+        if (!await renew(job)) return "released";
+        if (now() >= deadline) return retry(job, "tier_window_elapsed");
+        const key = await gateway.ensureTierKey(approval, memberId, new Date(deadline).toISOString());
+        if (!await renew(job)) return "released";
+        if (!await gateway.models(key, job.cohort.model)) return retry(job, "tier_key_unverified");
+        credentials.push({
+          memberId,
+          credential: sealCredential({ cohortId: job.cohort.id, memberId, key }),
+          claimHash: scopedLink(config.linkSecret, "claim", job.cohort.id, memberId).hash,
+        });
+      }
+      if (!await renew(job)) return "released";
+      const latest = await runner.status(identity);
+      if (latest.state !== "ready" || latest.podId !== approval.podId || Date.parse(latest.expiresAt) !== leaseEnds) {
+        return retry(job, "tier_lease_changed");
+      }
+      return await store.completeActivation(job.id, job.leaseToken, credentials, latest.expiresAt, grace)
+        ? "active" : "released";
+    } catch {
+      return retry(job, "tier_readiness_unavailable");
+    }
+  }
+
+  async function teardownCommitment(job) {
+    const { approval } = job.commitment;
+    let revoked = true;
+    for (const { memberId } of approval.enrollments) {
+      if (!await renew(job)) return "released";
+      try {
+        await gateway.revokeTierKey(approval.requestId, memberId);
+      } catch {
+        revoked = false;
+      }
+    }
+    if (!revoked) return retry(job, "tier_cleanup_unconfirmed", CLEANUP_RETRY_SECONDS);
+    return await store.completeJob(job.id, job.leaseToken) ? "closed" : "released";
+  }
+
   async function deliver(job) {
     const { cohort, members: [member] } = job;
     const confirmation = job.kind === "confirm";
@@ -263,10 +328,13 @@ export function createWorker({ store, runner, gateway, mail, sealCredential, con
 
     const path = confirmation ? "/confirm#confirm=" : "/access#claim=";
     const link = config.portalOrigin + cohortLinkPrefix(config.portalOrigin) + path + encodeURIComponent(token);
-    const subject = confirmation ? "Confirm your tabehodai pilot seat" : "Your tabehodai pilot is ready";
+    const subject = job.tierConfirmation ? "Confirm your tabehodai tier request"
+      : job.commitment ? "Your tabehodai tier is ready"
+      : confirmation ? "Confirm your tabehodai pilot seat" : "Your tabehodai pilot is ready";
     const text = confirmation
-      ? `Confirm this email address to take a seat in the tabehodai pilot.\n\n${link}\n\nThis link expires at ${job.validUntil}.\n`
-      : `Your tabehodai pilot is ready until ${job.validUntil}. Open your private link to claim your API key.\n\n${link}\n`;
+      ? `${job.tierConfirmation ? "Confirm this email address for your proposed tabehodai tier."
+        : "Confirm this email address to take a seat in the tabehodai pilot."}\n\n${link}\n\nThis link expires at ${job.validUntil}.\n`
+      : `Your tabehodai ${job.commitment ? "tier" : "pilot"} is ready until ${job.validUntil}. Open your private link to claim your API key.\n\n${link}\n`;
     try {
       await mail.send({ id: job.id, to: member.email, subject, text });
     } catch {
@@ -302,19 +370,19 @@ export function createWorker({ store, runner, gateway, mail, sealCredential, con
 
   return {
     async runOnce() {
-      const job = await store.claimJob(config.workerId, LEASE_SECONDS);
+      const job = await store.claimJob(config.workerId, LEASE_SECONDS, config.allowAuthoredService === true);
       if (!job) return null;
       let outcome;
       switch (job.kind) {
         case "activate":
-          outcome = await activate(job);
+          outcome = job.commitment ? await activateCommitment(job) : await activate(job);
           break;
         case "confirm":
         case "notify":
           outcome = await deliver(job);
           break;
         case "teardown":
-          outcome = await teardown(job);
+          outcome = job.commitment ? await teardownCommitment(job) : await teardown(job);
           break;
         default:
           throw new Error("unknown worker job");

@@ -232,6 +232,12 @@ A planning spot records interest under the proposed terms. Service requires
 approved funding and verified capacity. The funded pilot keeps its existing
 four-seat limit.
 
+For sponsored tier service, the operator can open email confirmation after
+signup closes. Friends opt in from their original signup browser. An allocated
+friend who confirms their address can receive a private, single-use key link
+once the operator approves funding and verifies the capacity. Their signup
+status shows when access is ready and when it ends.
+
 ### Run a funded cohort
 
 A configured organizer selects an offered model, duration and seat count.

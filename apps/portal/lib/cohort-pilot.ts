@@ -34,6 +34,8 @@ export type TestCheckoutQuote = TestCheckoutPrice & {
 export type TestCheckoutQuotes = Record<number, Record<number, TestCheckoutQuote>>;
 export type TestPaymentState = "available" | "pending" | "paid";
 
+type TierServiceState = Exclude<CohortState, "open"> | "verifying";
+
 type CohortFacts = {
   model: string;
   durationSeconds: number;
@@ -41,6 +43,9 @@ type CohortFacts = {
   concurrency: number;
   interestLimit?: number;
   commitmentPlan?: CommitmentPlan;
+  tierVerificationUntil?: string;
+  tierServiceState?: TierServiceState;
+  tierAccessUntil?: string | null;
   state: CohortState;
   fundingApproved?: boolean;
   testCheckout?: TestCheckoutPrice & { paidCount: number };

@@ -155,8 +155,29 @@ CREATE TABLE IF NOT EXISTS cohort_commitment_enrollments (
   FOREIGN KEY (cohort_id, tier_id) REFERENCES cohort_commitment_tiers ON DELETE CASCADE
 );
 
+ALTER TABLE cohort_commitment_enrollments ADD COLUMN IF NOT EXISTS verified_at timestamptz;
+
 CREATE INDEX IF NOT EXISTS cohort_commitment_enrollment_tier_idx
   ON cohort_commitment_enrollments (cohort_id, tier_id);
+
+-- This operator-controlled row keeps authored service separate from the
+-- legacy funding flag, including while an older release is installed.
+CREATE TABLE IF NOT EXISTS cohort_commitment_service (
+  cohort_id uuid PRIMARY KEY REFERENCES cohort_commitment_plans (cohort_id),
+  prepared_at timestamptz NOT NULL,
+  verification_until timestamptz NOT NULL,
+  state text NOT NULL DEFAULT 'verifying'
+    CHECK (state IN ('verifying', 'queued', 'starting', 'active', 'ending', 'ended', 'failed')),
+  sponsor_reference text,
+  approval jsonb,
+  starts_at timestamptz,
+  access_until timestamptz,
+  CHECK (isfinite(verification_until) AND verification_until > prepared_at
+    AND verification_until <= prepared_at + interval '24 hours'),
+  CHECK ((state = 'verifying') = (approval IS NULL)),
+  CHECK ((approval IS NULL) = (sponsor_reference IS NULL)),
+  CHECK ((approval IS NULL) = (access_until IS NULL))
+);
 
 -- Retain the former input table for existing installations and release rollback.
 CREATE TABLE IF NOT EXISTS stripe_test_prices (
@@ -229,7 +250,13 @@ RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
 BEGIN
-  IF EXISTS (SELECT FROM cohorts WHERE id = NEW.cohort_id AND NOT funding_approved) THEN
+  IF EXISTS (SELECT FROM cohorts WHERE id = NEW.cohort_id AND NOT funding_approved)
+     AND NOT EXISTS (
+       SELECT FROM cohort_commitment_service s
+       JOIN cohort_commitment_enrollments e ON e.cohort_id = s.cohort_id
+       WHERE s.cohort_id = NEW.cohort_id AND e.member_id = NEW.member_id
+         AND s.verification_until > clock_timestamp() AND NEW.valid_until = s.verification_until
+     ) THEN
     RETURN NULL;
   END IF;
   RETURN NEW;
@@ -630,6 +657,166 @@ BEGIN
 END
 $body$;
 
+-- Operator-only preparation permits a friend to opt into confirmation after
+-- recruiting ends. It creates no jobs and does not authorize model access.
+CREATE OR REPLACE FUNCTION prepare_commitment_service(text, uuid, uuid, timestamptz)
+RETURNS boolean LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  existing cohort_commitment_service%ROWTYPE;
+  instant timestamptz;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN RETURN false; END IF;
+  SELECT * INTO c FROM cohorts WHERE owner_id = $1 AND id = $2 AND join_expires_at <= statement_timestamp()
+    AND state = 'open' AND NOT funding_approved FOR UPDATE;
+  IF NOT FOUND OR EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id)
+     OR NOT EXISTS (SELECT FROM cohort_commitment_plans WHERE cohort_id = c.id AND plan_id = $3)
+  THEN RETURN false; END IF;
+  SELECT * INTO existing FROM cohort_commitment_service WHERE cohort_id = c.id;
+  IF FOUND THEN RETURN existing.verification_until IS NOT DISTINCT FROM $4; END IF;
+  instant := clock_timestamp();
+  IF $4 IS NULL OR NOT isfinite($4) OR $4 <= instant OR $4 > instant + interval '24 hours' THEN
+    RETURN false;
+  END IF;
+  INSERT INTO cohort_commitment_service (cohort_id, prepared_at, verification_until)
+  VALUES (c.id, instant, $4);
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION verified_commitment_candidate(text, uuid, uuid)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  candidate jsonb;
+BEGIN
+  candidate := settled_commitment_candidate($1, $2, $3);
+  IF candidate IS NULL OR NOT EXISTS (SELECT FROM cohort_commitment_service
+    WHERE cohort_id = $2 AND verification_until <= statement_timestamp())
+  THEN RETURN NULL; END IF;
+  -- Both confirmation and allocation take the cohort lock, so this fresh
+  -- snapshot is the final, consented subset of the proposed enrollments.
+  RETURN candidate || jsonb_build_object('enrollments', (
+    SELECT coalesce(jsonb_agg(entry ORDER BY entry->>'memberId'), '[]'::jsonb)
+    FROM jsonb_array_elements(candidate->'enrollments') entry
+    JOIN cohort_commitment_enrollments e ON e.cohort_id = $2 AND e.member_id::text = entry->>'memberId'
+    JOIN jobs j ON j.cohort_id = $2 AND j.member_id = e.member_id AND j.kind = 'confirm'
+    JOIN cohort_commitment_service s ON s.cohort_id = $2
+    WHERE e.verified_at < least(j.valid_until, s.verification_until)
+  ));
+END
+$body$;
+
+-- Operator records existing sponsor coverage and the separate protected
+-- publisher approval. The worker will independently confirm the live lease.
+CREATE OR REPLACE FUNCTION approve_commitment_service(text, uuid, jsonb, timestamptz, text)
+RETURNS boolean LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  service cohort_commitment_service%ROWTYPE;
+  candidate jsonb;
+  plan_id uuid;
+  allowance_id uuid;
+  runner_expires_at timestamptz;
+  instant timestamptz;
+  measured integer;
+  required numeric;
+BEGIN
+  IF jsonb_typeof($3) IS DISTINCT FROM 'object' OR jsonb_typeof($3->'capacity') IS DISTINCT FROM 'object'
+  THEN RETURN false; END IF;
+  IF current_setting('transaction_isolation') <> 'read committed'
+     OR length($3::text) > 262144 OR $4 IS NULL OR NOT isfinite($4)
+     OR $5 IS NULL OR $5 COLLATE "C" !~ '^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$'
+     OR ($3 - ARRAY['schemaVersion','owner','requestId','allowanceId','podId','expiresAt','capacity','plan','enrollments']) <> '{}'::jsonb
+     OR $3->'schemaVersion' IS DISTINCT FROM '1'::jsonb OR $3->'owner' IS DISTINCT FROM to_jsonb($1)
+     OR $3->'requestId' IS DISTINCT FROM to_jsonb($2)
+     OR coalesce($3->>'podId', '') !~ '^gpu-cohort-swift-[a-z0-9-]{1,64}$'
+     OR coalesce($3->>'expiresAt', '') COLLATE "C" !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?(Z|[+]00:00)$'
+     OR NOT valid_hash($3->'capacity'->>'manifestSha256') OR NOT valid_hash($3->'capacity'->>'evidenceSha256')
+     OR (($3->'capacity') - ARRAY['maxConcurrentRequests','manifestSha256','evidenceSha256']) <> '{}'::jsonb
+     OR jsonb_typeof($3->'capacity'->'maxConcurrentRequests') IS DISTINCT FROM 'number'
+  THEN RETURN false; END IF;
+
+  BEGIN
+    plan_id := ($3->'plan'->>'planId')::uuid;
+    allowance_id := ($3->>'allowanceId')::uuid;
+    runner_expires_at := ($3->>'expiresAt')::timestamptz;
+    measured := ($3->'capacity'->>'maxConcurrentRequests')::integer;
+  EXCEPTION WHEN invalid_text_representation OR invalid_datetime_format OR datetime_field_overflow OR numeric_value_out_of_range THEN
+    RETURN false;
+  END;
+  IF plan_id IS NULL OR allowance_id IS NULL OR runner_expires_at IS NULL OR NOT isfinite(runner_expires_at)
+     OR NOT coalesce(measured BETWEEN 1 AND 128, false) THEN RETURN false; END IF;
+
+  SELECT * INTO c FROM cohorts WHERE owner_id = $1 AND id = $2 AND state = 'open' AND NOT funding_approved FOR UPDATE;
+  IF NOT FOUND OR c.model <> 'swift-flash-next-cohort'
+     OR EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) THEN RETURN false; END IF;
+  SELECT * INTO service FROM cohort_commitment_service WHERE cohort_id = c.id FOR UPDATE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  IF service.approval IS NOT NULL THEN
+    RETURN (service.approval, service.access_until, service.sponsor_reference) = ($3, $4, $5);
+  END IF;
+
+  candidate := verified_commitment_candidate($1, $2, plan_id);
+  instant := clock_timestamp();
+  IF candidate IS NULL OR candidate->'plan' IS DISTINCT FROM $3->'plan'
+     OR candidate->'enrollments' IS DISTINCT FROM $3->'enrollments'
+     OR jsonb_array_length(candidate->'enrollments') = 0
+     OR $4 <= instant OR $4 >= runner_expires_at
+     OR $4 > instant + make_interval(secs => c.duration_seconds)
+     OR $4 <> date_trunc('milliseconds', $4) THEN RETURN false; END IF;
+
+  -- Reserve the higher cap at every published spot so in-flight requests
+  -- draining across a change cannot exceed the measured envelope.
+  SELECT sum(t.spots::numeric * greatest(t.off_peak_requests, t.peak_requests))
+  INTO required FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id;
+  IF required IS NULL OR required > measured THEN RETURN false; END IF;
+
+  UPDATE cohort_commitment_service SET state = 'queued', sponsor_reference = $5,
+    approval = $3, access_until = $4 WHERE cohort_id = c.id;
+  INSERT INTO jobs (cohort_id, kind, valid_until, runner_allowance_id)
+  VALUES (c.id, 'activate', $4, allowance_id);
+  INSERT INTO jobs (cohort_id, kind, available_at) VALUES (c.id, 'teardown', $4);
+  RETURN true;
+END
+$body$;
+
+-- Revoke any unclaimed credentials immediately. Schedule gateway cleanup
+-- after the previous activation lease to fence a command already in flight.
+CREATE OR REPLACE FUNCTION revoke_commitment_service(text, uuid)
+RETURNS boolean LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  activation jobs%ROWTYPE;
+  cleanup uuid;
+  service cohort_commitment_service%ROWTYPE;
+BEGIN
+  IF NOT EXISTS (SELECT FROM cohorts WHERE owner_id = $1 AND id = $2 AND NOT funding_approved) THEN
+    RETURN false;
+  END IF;
+  SELECT * INTO activation FROM jobs WHERE cohort_id = $2 AND kind = 'activate' FOR UPDATE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  SELECT id INTO cleanup FROM jobs WHERE cohort_id = $2 AND kind = 'teardown' FOR UPDATE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  SELECT * INTO service FROM cohort_commitment_service WHERE cohort_id = $2 FOR UPDATE;
+  IF NOT FOUND OR service.approval IS NULL THEN RETURN false; END IF;
+  IF service.state IN ('ending', 'ended', 'failed') THEN RETURN true; END IF;
+
+  IF activation.completed_at IS NULL THEN
+    UPDATE jobs SET completed_at = clock_timestamp(), lease_token = NULL, lease_until = NULL WHERE id = activation.id;
+  END IF;
+  UPDATE cohort_commitment_service SET state = 'ending' WHERE cohort_id = $2;
+  UPDATE jobs SET available_at = greatest(clock_timestamp(), activation.lease_until) WHERE id = cleanup;
+  RETURN true;
+END
+$body$;
+
 CREATE OR REPLACE FUNCTION public_status(c cohorts)
 RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -661,7 +848,7 @@ SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
   SELECT public_status(c) || jsonb_build_object(
     'members', coalesce(
-      (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email, 'confirmedAt', m.confirmed_at) ||
+      (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email, 'confirmedAt', coalesce(e.verified_at, m.confirmed_at)) ||
                          CASE WHEN EXISTS (SELECT FROM stripe_test_cohorts p WHERE p.cohort_id = c.id)
                            THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
                            ELSE '{}'::jsonb END
@@ -688,6 +875,12 @@ AS $body$
     FROM stripe_test_cohorts p WHERE p.cohort_id = c.id AND p.quote IS NOT NULL
   ), '{}'::jsonb) || coalesce(peak_status(c, NULL, true), '{}'::jsonb)
   || coalesce(commitment_status(c, NULL, true), '{}'::jsonb)
+  || coalesce((
+    SELECT jsonb_build_object('tierServiceState', s.state, 'tierVerificationUntil', s.verification_until,
+      'tierAccessUntil', s.access_until, 'confirmedCount', (
+        SELECT count(e.verified_at) FROM cohort_commitment_enrollments e WHERE e.cohort_id = c.id
+      )) FROM cohort_commitment_service s WHERE s.cohort_id = c.id
+  ), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION receipt_status(c cohorts, m members)
@@ -695,7 +888,9 @@ RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
   SELECT (public_status(c) - 'id') || jsonb_build_object(
-    'cohortId', c.id, 'confirmedAt', m.confirmed_at, 'claimedAt', m.claimed_at,
+    'cohortId', c.id, 'confirmedAt', coalesce(m.confirmed_at, (
+      SELECT e.verified_at FROM cohort_commitment_enrollments e WHERE e.cohort_id = c.id AND e.member_id = m.id
+    )), 'claimedAt', m.claimed_at,
     'deliveryState', (
       SELECT CASE
         WHEN j.completed_at IS NOT NULL THEN 'sent'
@@ -710,6 +905,15 @@ AS $body$
     ELSE '{}'::jsonb END
   || coalesce(peak_status(c, m.id, false), '{}'::jsonb)
   || coalesce(commitment_status(c, m.id, false), '{}'::jsonb)
+  || coalesce((
+    SELECT jsonb_build_object('tierVerificationUntil', s.verification_until)
+      || CASE WHEN EXISTS (
+        SELECT FROM jsonb_array_elements(s.approval->'enrollments') e WHERE e->>'memberId' = m.id::text
+      ) THEN jsonb_build_object('tierServiceState', s.state, 'tierAccessUntil', s.access_until,
+        'state', s.state, 'startsAt', s.starts_at, 'expiresAt', s.access_until)
+        ELSE '{}'::jsonb END
+    FROM cohort_commitment_service s WHERE s.cohort_id = c.id
+  ), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION cohort_offer(boolean)
@@ -1302,7 +1506,38 @@ RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$ SELECT join_cohort($1, $2, $3, NULL, NULL) $body$;
 
--- Only funded cohorts verify and admit contacts, then queue at the seat threshold.
+-- The app derives $2 from the private browser receipt. Use the same outcome
+-- for authentic allocated, waitlisted, and masked requests.
+CREATE OR REPLACE FUNCTION request_commitment_confirmation(uuid, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  deadline timestamptz;
+  member uuid;
+BEGIN
+  IF NOT valid_hash($2) THEN RETURN false; END IF;
+  IF NOT EXISTS (SELECT FROM cohort_commitment_requests AS r JOIN cohort_commitment_service AS s USING (cohort_id)
+    WHERE r.cohort_id = $1 AND r.receipt_hash = $2 AND s.verification_until > clock_timestamp()
+  ) THEN RETURN false; END IF;
+  PERFORM FROM cohorts WHERE id = $1 FOR UPDATE;
+  SELECT verification_until INTO deadline FROM cohort_commitment_service WHERE cohort_id = $1;
+  IF deadline IS NULL OR deadline <= clock_timestamp() OR NOT EXISTS (
+    SELECT FROM cohort_commitment_requests WHERE cohort_id = $1 AND receipt_hash = $2
+  ) THEN RETURN false; END IF;
+  SELECT m.id INTO member FROM members m
+    JOIN cohort_commitment_enrollments e ON e.cohort_id = m.cohort_id AND e.member_id = m.id
+    WHERE m.cohort_id = $1 AND m.receipt_hash = $2;
+  IF FOUND AND NOT EXISTS (SELECT FROM jobs WHERE member_id = member AND kind = 'confirm') THEN
+    INSERT INTO jobs (cohort_id, member_id, kind, valid_until)
+    VALUES ($1, member, 'confirm', deadline) ON CONFLICT DO NOTHING;
+  END IF;
+  RETURN true;
+END
+$body$;
+
+-- Funded pilot confirmation queues at the seat threshold. Authored confirmation
+-- records consent without admission or activation.
 CREATE OR REPLACE FUNCTION confirm_contact(text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -1320,9 +1555,18 @@ BEGIN
   SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
   SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
   admitted := clock_timestamp();
-  IF NOT c.funding_approved OR NOT EXISTS (
-    SELECT FROM jobs WHERE kind = 'confirm' AND member_id = m.id AND valid_until > admitted
-  ) THEN
+  IF NOT EXISTS (SELECT FROM jobs WHERE kind = 'confirm' AND member_id = m.id AND valid_until > admitted) THEN
+    RETURN NULL;
+  END IF;
+  IF NOT c.funding_approved THEN
+    IF EXISTS (
+      SELECT FROM cohort_commitment_service s JOIN cohort_commitment_enrollments e ON e.cohort_id = s.cohort_id
+      WHERE s.cohort_id = c.id AND e.member_id = m.id AND s.verification_until > admitted
+    ) THEN
+      UPDATE cohort_commitment_enrollments SET verified_at = admitted
+      WHERE cohort_id = c.id AND member_id = m.id AND verified_at IS NULL;
+      RETURN receipt_status(c, m);
+    END IF;
     RETURN NULL;
   END IF;
   IF m.confirmed_at IS NOT NULL THEN
@@ -1349,17 +1593,24 @@ DECLARE
   sealed text;
   c cohorts%ROWTYPE;
   m members%ROWTYPE;
+  service cohort_commitment_service%ROWTYPE;
 BEGIN
   SELECT * INTO m FROM members WHERE valid_hash($1) AND claim_hash = $1;
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
   SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
+  IF c.funding_approved THEN
+    IF c.state <> 'active' OR c.expires_at <= clock_timestamp() THEN RETURN NULL; END IF;
+  ELSE
+    SELECT * INTO service FROM cohort_commitment_service WHERE cohort_id = c.id FOR SHARE;
+    IF NOT FOUND OR service.state <> 'active' OR service.access_until <= clock_timestamp()
+       OR NOT EXISTS (SELECT FROM jsonb_array_elements(service.approval->'enrollments') e
+         WHERE e->>'memberId' = m.id::text) THEN RETURN NULL; END IF;
+  END IF;
   SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
   IF m.claim_hash IS DISTINCT FROM $1 OR m.credential IS NULL
-     OR NOT c.funding_approved OR c.state <> 'active' OR c.expires_at <= clock_timestamp() THEN
-    RETURN NULL;
-  END IF;
+     OR coalesce(service.access_until, c.expires_at) <= clock_timestamp() THEN RETURN NULL; END IF;
 
   sealed := m.credential;
   UPDATE members SET credential = NULL, claim_hash = NULL, claimed_at = clock_timestamp() WHERE id = m.id;
@@ -1367,7 +1618,7 @@ BEGIN
 END
 $body$;
 
-CREATE OR REPLACE FUNCTION claim_job(text, integer)
+CREATE OR REPLACE FUNCTION claim_job(text, integer, boolean)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
@@ -1377,6 +1628,7 @@ DECLARE
   allowance_id uuid;
   j jobs%ROWTYPE;
   c cohorts%ROWTYPE;
+  service cohort_commitment_service%ROWTYPE;
   claimed timestamptz;
 BEGIN
   IF $1 IS NULL OR $1 !~ '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$'
@@ -1389,17 +1641,24 @@ BEGIN
 
   SELECT q.* INTO j
   FROM jobs q JOIN cohorts cohort ON cohort.id = q.cohort_id
+  LEFT JOIN cohort_commitment_service authored ON authored.cohort_id = cohort.id
   WHERE q.completed_at IS NULL AND q.hold_at IS NULL AND q.available_at <= claimed
     AND (q.lease_until IS NULL OR q.lease_until <= claimed)
     AND (q.valid_until IS NULL OR q.valid_until > claimed)
     AND CASE q.kind
-      WHEN 'confirm' THEN cohort.funding_approved AND cohort.state = 'open'
-        AND cohort.join_expires_at > claimed AND q.attempts < 3
+      WHEN 'confirm' THEN cohort.state = 'open' AND q.attempts < 3
+        AND ((cohort.funding_approved AND cohort.join_expires_at > claimed)
+          OR ($3 IS TRUE AND authored.state = 'verifying'
+            AND authored.verification_until = q.valid_until AND authored.verification_until > claimed
+            AND EXISTS (SELECT FROM cohort_commitment_enrollments e
+              WHERE e.cohort_id = cohort.id AND e.member_id = q.member_id AND e.verified_at IS NULL)))
         AND EXISTS (SELECT FROM members m WHERE m.id = q.member_id AND m.confirmed_at IS NULL)
-      WHEN 'activate' THEN cohort.funding_approved AND (holder IS NULL OR holder = cohort.id)
-        AND cohort.state IN ('queued', 'starting')
-      WHEN 'notify' THEN cohort.state = 'active'
-      WHEN 'teardown' THEN holder = cohort.id AND cohort.state IN ('active', 'ending')
+      WHEN 'activate' THEN (cohort.funding_approved AND (holder IS NULL OR holder = cohort.id)
+        AND cohort.state IN ('queued', 'starting')) OR ($3 IS TRUE AND authored.state IN ('queued', 'starting'))
+      WHEN 'notify' THEN cohort.state = 'active' OR ($3 IS TRUE AND authored.state = 'active')
+      WHEN 'teardown' THEN (holder = cohort.id AND cohort.state IN ('active', 'ending'))
+        OR ($3 IS NOT NULL AND authored.state IN ('queued', 'starting', 'active', 'ending')
+          AND (authored.state = 'ending' OR authored.access_until <= claimed))
     END
   ORDER BY CASE q.kind WHEN 'teardown' THEN 0 WHEN 'activate' THEN 1 ELSE 2 END, q.available_at, q.id
   LIMIT 1 FOR UPDATE OF q SKIP LOCKED;
@@ -1413,13 +1672,22 @@ BEGIN
       worker_id = $1, attempts = attempts + 1
   WHERE id = j.id RETURNING * INTO j;
 
-  IF j.kind = 'activate' THEN
-    UPDATE capacity SET cohort_id = j.cohort_id WHERE singleton;
-    UPDATE cohorts SET state = 'starting' WHERE id = j.cohort_id;
-  ELSIF j.kind = 'teardown' THEN
-    UPDATE cohorts SET state = 'ending' WHERE id = j.cohort_id;
-  END IF;
   SELECT * INTO c FROM cohorts WHERE id = j.cohort_id;
+  SELECT * INTO service FROM cohort_commitment_service WHERE cohort_id = j.cohort_id;
+  IF j.kind = 'activate' THEN
+    IF service.approval IS NOT NULL THEN
+      UPDATE cohort_commitment_service SET state = 'starting' WHERE cohort_id = c.id;
+    ELSE
+      UPDATE capacity SET cohort_id = j.cohort_id WHERE singleton;
+      UPDATE cohorts SET state = 'starting' WHERE id = j.cohort_id;
+    END IF;
+  ELSIF j.kind = 'teardown' THEN
+    IF service.approval IS NOT NULL THEN
+      UPDATE cohort_commitment_service SET state = 'ending' WHERE cohort_id = c.id;
+    ELSE
+      UPDATE cohorts SET state = 'ending' WHERE id = j.cohort_id;
+    END IF;
+  END IF;
   SELECT q.id, q.runner_allowance_id INTO activation_id, allowance_id
   FROM jobs q WHERE q.cohort_id = c.id AND q.kind = 'activate';
 
@@ -1427,19 +1695,35 @@ BEGIN
     'id', j.id, 'kind', j.kind, 'leaseToken', j.lease_token, 'attempt', j.attempts,
     'createdAt', j.created_at, 'submittedAt', j.submitted_at, 'probePodId', j.probe_pod_id,
     'probeAccessUntil', j.probe_access_until, 'validUntil', j.valid_until,
-    'expiresAt', c.expires_at,
+    'expiresAt', coalesce(service.access_until, c.expires_at),
     'activationJobId', activation_id, 'runnerAllowanceId', allowance_id,
     'cohort', jsonb_build_object('id', c.id, 'ownerId', c.owner_id, 'model', c.model,
                                  'durationSeconds', c.duration_seconds,
                                  'memberCount', c.member_count, 'concurrency', c.concurrency),
     'members', coalesce((
-      SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email) ORDER BY m.id)
+      SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email)
+        || CASE WHEN service.approval IS NOT NULL THEN jsonb_build_object('tierId', (
+          SELECT (entry->>'tierId')::integer FROM jsonb_array_elements(service.approval->'enrollments') entry
+          WHERE entry->>'memberId' = m.id::text
+        )) ELSE '{}'::jsonb END ORDER BY m.id)
       FROM members m WHERE m.cohort_id = c.id
-        AND (m.id = j.member_id OR (j.member_id IS NULL AND m.confirmed_at IS NOT NULL))
+        AND (m.id = j.member_id OR (j.member_id IS NULL AND (
+          (service.approval IS NULL AND m.confirmed_at IS NOT NULL) OR EXISTS (
+            SELECT FROM jsonb_array_elements(service.approval->'enrollments') e WHERE e->>'memberId' = m.id::text
+          ))))
     ), '[]'::jsonb)
-  );
+  ) || CASE
+    WHEN j.kind = 'confirm' AND NOT c.funding_approved THEN jsonb_build_object('tierConfirmation', true)
+    WHEN service.approval IS NOT NULL THEN jsonb_build_object('commitment',
+      jsonb_build_object('approval', service.approval, 'accessUntil', service.access_until))
+    ELSE '{}'::jsonb END;
 END
 $body$;
+
+CREATE OR REPLACE FUNCTION claim_job(text, integer)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT claim_job($1, $2, NULL::boolean) $body$;
 
 CREATE OR REPLACE FUNCTION locked_job(uuid, uuid)
 RETURNS jobs LANGUAGE sql
@@ -1546,11 +1830,17 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO c FROM cohorts WHERE id = j.cohort_id FOR UPDATE;
-  IF c.state <> 'open' OR least(c.join_expires_at, j.valid_until, j.lease_until) <= clock_timestamp() THEN
+  IF c.state <> 'open' OR least(j.valid_until, j.lease_until) <= clock_timestamp()
+     OR (c.funding_approved AND c.join_expires_at <= clock_timestamp())
+     OR (NOT c.funding_approved AND NOT EXISTS (
+       SELECT FROM cohort_commitment_service WHERE cohort_id = c.id AND verification_until = j.valid_until
+     )) THEN
     RETURN false;
   END IF;
   UPDATE members SET verification_hash = $3
   WHERE id = j.member_id AND confirmed_at IS NULL
+    AND NOT EXISTS (SELECT FROM cohort_commitment_enrollments e
+      WHERE e.cohort_id = c.id AND e.member_id = j.member_id AND e.verified_at IS NOT NULL)
     AND (verification_hash IS NULL OR verification_hash = $3);
   RETURN FOUND;
 END
@@ -1566,7 +1856,8 @@ BEGIN
   IF $3 IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid runner allowance';
   END IF;
-  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NOT NULL THEN
+  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NOT NULL
+     OR EXISTS (SELECT FROM cohort_commitment_service WHERE cohort_id = j.cohort_id) THEN
     RETURN false;
   END IF;
   UPDATE jobs SET submitted_at = clock_timestamp(), runner_allowance_id = $3 WHERE id = j.id;
@@ -1587,7 +1878,8 @@ BEGIN
   IF $3 IS NULL OR $3 !~ '^[a-z0-9_-]{1,64}$' THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid runner identity';
   END IF;
-  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NULL THEN
+  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NULL
+     OR EXISTS (SELECT FROM cohort_commitment_service WHERE cohort_id = j.cohort_id) THEN
     RETURN NULL;
   END IF;
   IF j.probe_pod_id IS NULL THEN
@@ -1617,28 +1909,38 @@ AS $body$
 DECLARE
   j jobs%ROWTYPE := locked_job($1, $2);
   c cohorts%ROWTYPE;
+  service cohort_commitment_service%ROWTYPE;
+  permitted_count integer;
   ready_at timestamptz;
-  ends timestamptz := j.probe_access_until;
+  ends timestamptz;
 BEGIN
-  IF j.id IS NULL OR j.kind <> 'activate' OR ends IS NULL THEN
-    RETURN false;
-  END IF;
+  IF j.id IS NULL OR j.kind <> 'activate' THEN RETURN false; END IF;
   SELECT * INTO c FROM cohorts WHERE id = j.cohort_id FOR UPDATE;
-  IF c.state <> 'starting' OR j.lease_until <= clock_timestamp() THEN
-    RETURN false;
+  SELECT * INTO service FROM cohort_commitment_service WHERE cohort_id = c.id FOR UPDATE;
+  IF service.approval IS NOT NULL AND service.state = 'starting' THEN
+    ends := service.access_until;
+    permitted_count := jsonb_array_length(service.approval->'enrollments');
+  ELSIF c.funding_approved AND c.state = 'starting' THEN
+    ends := j.probe_access_until;
+    permitted_count := c.member_count;
   END IF;
+  IF ends IS NULL OR j.lease_until <= clock_timestamp() THEN RETURN false; END IF;
 
   IF $3 IS NULL OR jsonb_typeof($3) <> 'array' THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid activation credentials';
   END IF;
-  IF jsonb_array_length($3) <> c.member_count OR EXISTS (
+  IF jsonb_array_length($3) <> permitted_count OR EXISTS (
     SELECT FROM jsonb_array_elements($3) item
     LEFT JOIN members m ON m.id::text = item->>'memberId' AND m.cohort_id = c.id
-    WHERE m.confirmed_at IS NULL OR NOT valid_hash(item->>'claimHash')
+    WHERE m.id IS NULL OR (service.approval IS NULL AND m.confirmed_at IS NULL)
+      OR NOT valid_hash(item->>'claimHash')
       OR length(coalesce(item->>'credential', '')) NOT BETWEEN 42 AND 723
       OR item->>'credential' !~ '^v1\.[a-zA-Z0-9_-]+$'
-  ) OR (SELECT count(DISTINCT item->>'memberId') FROM jsonb_array_elements($3) item) <> c.member_count
-    OR (SELECT count(DISTINCT item->>'claimHash') FROM jsonb_array_elements($3) item) <> c.member_count THEN
+      OR (service.approval IS NOT NULL AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements(service.approval->'enrollments') e WHERE e->>'memberId' = m.id::text
+      ))
+  ) OR (SELECT count(DISTINCT item->>'memberId') FROM jsonb_array_elements($3) item) <> permitted_count
+    OR (SELECT count(DISTINCT item->>'claimHash') FROM jsonb_array_elements($3) item) <> permitted_count THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid activation credentials';
   END IF;
 
@@ -1647,7 +1949,8 @@ BEGIN
     RETURN false;
   END IF;
   IF $4 IS NULL OR NOT isfinite($4) OR $5 IS NULL OR $5 NOT BETWEEN 1 AND 3600
-     OR $4 < ends + make_interval(secs => $5) THEN
+     OR $4 < ends + make_interval(secs => $5)
+     OR (service.approval IS NOT NULL AND $4 IS DISTINCT FROM (service.approval->>'expiresAt')::timestamptz) THEN
     RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Runner lease cannot cover the cohort window';
   END IF;
 
@@ -1657,11 +1960,14 @@ BEGIN
   WHERE m.cohort_id = c.id AND m.id::text = item->>'memberId';
 
   INSERT INTO jobs (cohort_id, member_id, kind, valid_until)
-  SELECT c.id, m.id, 'notify', ends FROM members m WHERE m.cohort_id = c.id AND m.confirmed_at IS NOT NULL;
-  INSERT INTO jobs (cohort_id, kind, available_at) VALUES (c.id, 'teardown', ends);
-
-  UPDATE cohorts SET state = 'active', starts_at = ends - make_interval(secs => c.duration_seconds),
-                     expires_at = ends WHERE id = c.id;
+  SELECT c.id, m.id, 'notify', ends FROM members m WHERE m.cohort_id = c.id AND m.claim_hash IS NOT NULL;
+  IF service.approval IS NOT NULL THEN
+    UPDATE cohort_commitment_service SET state = 'active', starts_at = ready_at WHERE cohort_id = c.id;
+  ELSE
+    INSERT INTO jobs (cohort_id, kind, available_at) VALUES (c.id, 'teardown', ends);
+    UPDATE cohorts SET state = 'active', starts_at = ends - make_interval(secs => c.duration_seconds),
+                       expires_at = ends WHERE id = c.id;
+  END IF;
   UPDATE jobs SET completed_at = ready_at, lease_token = NULL, lease_until = NULL WHERE id = j.id;
   RETURN true;
 END
@@ -1677,7 +1983,8 @@ BEGIN
   IF NOT valid_code($3) THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid failure code';
   END IF;
-  IF j.id IS NULL OR j.kind <> 'activate' THEN
+  IF j.id IS NULL OR j.kind <> 'activate'
+     OR EXISTS (SELECT FROM cohort_commitment_service WHERE cohort_id = j.cohort_id) THEN
     RETURN false;
   END IF;
 
@@ -1707,10 +2014,14 @@ BEGIN
   END IF;
 
   IF j.kind = 'teardown' THEN
-    UPDATE cohorts SET state = CASE WHEN failure_code IS NULL THEN 'ended' ELSE 'failed' END
-    WHERE id = j.cohort_id;
+    UPDATE cohort_commitment_service SET state = CASE WHEN starts_at IS NULL THEN 'failed' ELSE 'ended' END
+    WHERE cohort_id = j.cohort_id AND state = 'ending';
+    IF NOT FOUND THEN
+      UPDATE cohorts SET state = CASE WHEN failure_code IS NULL THEN 'ended' ELSE 'failed' END
+      WHERE id = j.cohort_id;
+      UPDATE capacity SET cohort_id = NULL WHERE singleton AND cohort_id = j.cohort_id;
+    END IF;
     UPDATE members SET credential = NULL, claim_hash = NULL WHERE cohort_id = j.cohort_id;
-    UPDATE capacity SET cohort_id = NULL WHERE singleton AND cohort_id = j.cohort_id;
   END IF;
 
   UPDATE jobs SET completed_at = clock_timestamp(), lease_token = NULL, lease_until = NULL WHERE id = j.id;
@@ -1732,11 +2043,11 @@ GRANT EXECUTE ON FUNCTION
   choose_commitment_tier(uuid, text, uuid, integer, text), commitment_signup_preview(uuid, text),
   publish_peak_windows(text, uuid, text, integer[], integer[], integer[]),
   choose_peak_windows(text, uuid, integer[]), save_peak_preferences(text, integer[]),
-  confirm_contact(text), redeem_claim(text)
+  confirm_contact(text), request_commitment_confirmation(uuid, text), redeem_claim(text)
 TO tabehodai_cohort_web;
 
 GRANT EXECUTE ON FUNCTION
-  claim_job(text, integer), renew_lease(uuid, uuid, integer), retry_job(uuid, uuid, text, integer),
+  claim_job(text, integer), claim_job(text, integer, boolean), renew_lease(uuid, uuid, integer), retry_job(uuid, uuid, text, integer),
   quarantine_job(uuid, uuid, text), resume_job(uuid), record_verification_hash(uuid, uuid, text),
   record_activation_submission(uuid, uuid, uuid), record_activation_probe(uuid, uuid, text, timestamptz, integer),
   complete_activation(uuid, uuid, jsonb, timestamptz, integer),
