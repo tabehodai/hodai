@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS cohorts (
 -- Cohorts from the configured pilot retain their existing activation behavior.
 ALTER TABLE cohorts ADD COLUMN IF NOT EXISTS funding_approved boolean NOT NULL DEFAULT true
   CHECK (funding_approved OR state = 'open');
-ALTER TABLE cohorts ALTER COLUMN funding_approved DROP DEFAULT;
+-- Earlier configured-pilot writers omit this column after a release rollback.
+ALTER TABLE cohorts ALTER COLUMN funding_approved SET DEFAULT true;
 
 CREATE INDEX IF NOT EXISTS cohorts_owner_idx ON cohorts (owner_id, created_at DESC);
 
@@ -152,6 +153,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_member_unique
 CREATE INDEX IF NOT EXISTS jobs_available_idx
   ON jobs (available_at) WHERE completed_at IS NULL AND hold_at IS NULL;
 CREATE INDEX IF NOT EXISTS jobs_cohort_idx ON jobs (cohort_id);
+
+-- Older join_cohort functions may be reinstalled after an application rollback.
+CREATE OR REPLACE FUNCTION guard_confirmation_job()
+RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+BEGIN
+  IF EXISTS (SELECT FROM cohorts WHERE id = NEW.cohort_id AND NOT funding_approved) THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END
+$body$;
+
+CREATE OR REPLACE TRIGGER guard_confirmation_job
+BEFORE INSERT ON jobs
+FOR EACH ROW WHEN (NEW.kind = 'confirm')
+EXECUTE FUNCTION guard_confirmation_job();
 
 CREATE TABLE IF NOT EXISTS capacity (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
