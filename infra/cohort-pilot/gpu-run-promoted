@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+case "${GPU_RUNNER_NATS_PYTHON:-}" in
+    /*) ;;
+    *)
+        printf '%s\n' 'GPU_RUNNER_NATS_PYTHON must identify the private runner Python by absolute path' >&2
+        exit 1
+        ;;
+esac
+
+exec "$GPU_RUNNER_NATS_PYTHON" \
+    /usr/local/libexec/management-plane/gpu-runner-inference-discovery/current/scripts/gpu-run "$@"

@@ -1,0 +1,47 @@
+# Friend cohort pilot
+
+An organizer creates a short inference cohort and shares its signup link. A seat counts when a member confirms their email. The final confirmation queues one start for the cohort. The worker verifies a chat completion through the gateway, then fixes the access deadline before issuing member keys.
+
+## Prepare the pilot
+
+Use the host setup for the database, portal, worker, and HTTPS ingress. The organizer uses the member portal at `/pilot`. The private operator console continues to show the existing gateway roster. Follow the [cohort pilot host setup](../../infra/cohort-pilot/README.md).
+
+Configure one offer for the dedicated `swift-flash-next-cohort` route. Allow up to four seats, with one concurrent request per seat. Choose durations that fit the approved runner allowance after startup and cleanup time. Reserve the billable capacity before enabling the worker's launch setting. Give the worker its scoped runner and gateway credentials and configure the approved SMTP sender. See the [cohort database setup](../../control/cohorts/README.md) and [worker setup](../../control/worker/README.md).
+
+## Run a cohort
+
+1. Sign in at `/pilot`, choose the duration and seat count, and create the cohort. Copy the signup link and share it with the intended group.
+2. Members enter their own email addresses. Each member opens the confirmation email and selects **Confirm email**. Refresh the cohort status to see the confirmed seat count.
+3. Once the last seat is confirmed, wait for **Ready**. The worker verifies the assigned model with a temporary gateway key and revokes it before issuing member keys. The ready email contains a private claim link for one member.
+4. Members open their claim links and select **Reveal API key**. Save the key in the client's secret store before closing the page. Use the displayed model and OpenAI base URL.
+5. When the access window ends, the worker retires the owned runner lease and revokes the cohort's keys. Check that the cohort reaches **Ended**.
+
+If a cohort remains in **Starting**, check the worker status and the owned runner lease. Keep the same cohort so the worker can resume the existing request. If it remains in **Ending**, verify that the controller confirms the lease is closed and the gateway confirms key revocation.
+
+## Run local acceptance
+
+The acceptance run starts the production-built Next.js portal, a disposable PostgreSQL cluster, LiteLLM, and a loopback SMTP server. Chromium drives the organizer and member screens. The worker uses its normal database dispatch and application adapters. A controlled runner command returns lease responses. A local OpenAI-compatible fixture responds to chat requests. The acceptance run uses synthetic email addresses and keys.
+
+Install Node.js 22 or newer, Python 3.12, uv, OpenSSL, PostgreSQL 18, and the Debian or Ubuntu `postgresql-common` package. Chromium needs its Playwright system dependencies. Prepare the pinned LiteLLM executable, Prisma bindings, and schema in a disposable environment.
+
+```sh
+pilot_test_env="$(mktemp -d /var/tmp/tabehodai-acceptance-libs.XXXXXX)"
+uv venv --python 3.12 "$pilot_test_env/venv"
+uv pip install --python "$pilot_test_env/venv/bin/python" 'litellm[proxy,extra_proxy]==1.101.2'
+pilot_schema=$(printf '%s' "$pilot_test_env"/venv/lib/python*/site-packages/litellm/proxy/schema.prisma)
+PATH="$pilot_test_env/venv/bin:$PATH" "$pilot_test_env/venv/bin/prisma" generate --schema "$pilot_schema"
+PATH="$pilot_test_env/venv/bin:$PATH" "$pilot_test_env/venv/bin/prisma" migrate diff \
+  --from-empty --to-schema-datamodel "$pilot_schema" --script > "$pilot_test_env/venv/cohort-fixture-schema.sql"
+export TABEHODAI_TEST_LITELLM="$pilot_test_env/venv/bin/litellm"
+```
+
+From `apps/portal`, build and run the fixture.
+
+```sh
+npm ci
+npx playwright install chromium
+NEXT_TELEMETRY_DISABLED=1 npm run build
+pg_virtualenv node --test test/cohort-acceptance.mjs
+```
+
+The test races duplicate signups and workers. It simulates a lost wake response and exercises a failed readiness probe before a successful one. It checks one-time key redemption, model isolation, and the one-request concurrency limit on a live completion. It checks the configured key lifetime and advances the cohort and key expiry in the disposable database. It verifies that LiteLLM rejects an expired key before the worker clears claims, revokes keys, and releases the owned lease. The run covers local dispatch and access. GPU capacity, the live runner, and external mail delivery need a separate pilot.

@@ -1,0 +1,22 @@
+[Unit]
+Description=Tabehodai cohort tunnel origin
+After=tabehodai-cohort-web.service
+Wants=tabehodai-cohort-web.service
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/tabehodai-cohort/ingress.env
+ExecStart=/usr/bin/caddy run --config /etc/tabehodai-cohort/Caddyfile --adapter caddyfile
+StateDirectory=tabehodai-cohort-caddy
+Environment=XDG_DATA_HOME=/var/lib/tabehodai-cohort-caddy
+Environment=XDG_CONFIG_HOME=/var/lib/tabehodai-cohort-caddy
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

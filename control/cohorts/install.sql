@@ -1,0 +1,744 @@
+-- Install as the database administrator. Configure the offer separately.
+\set ON_ERROR_STOP on
+
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
+DO $roles$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'tabehodai_cohort_owner') THEN
+    CREATE ROLE tabehodai_cohort_owner NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'tabehodai_cohort_web') THEN
+    CREATE ROLE tabehodai_cohort_web NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'tabehodai_cohort_worker') THEN
+    CREATE ROLE tabehodai_cohort_worker NOLOGIN;
+  END IF;
+END;
+$roles$;
+
+CREATE SCHEMA IF NOT EXISTS tabehodai_cohort AUTHORIZATION tabehodai_cohort_owner;
+REVOKE ALL ON SCHEMA tabehodai_cohort FROM PUBLIC;
+GRANT USAGE ON SCHEMA tabehodai_cohort TO tabehodai_cohort_web, tabehodai_cohort_worker;
+
+SET LOCAL ROLE tabehodai_cohort_owner;
+SET LOCAL search_path = tabehodai_cohort, pg_catalog, pg_temp;
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
+CREATE TABLE IF NOT EXISTS offer (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  model text NOT NULL CHECK (model = 'swift-flash-next-cohort'),
+  duration_options_seconds integer[] NOT NULL CHECK (
+    cardinality(duration_options_seconds) BETWEEN 1 AND 24
+    AND array_ndims(duration_options_seconds) = 1
+    AND array_position(duration_options_seconds, NULL) IS NULL
+    AND 1 <= ALL(duration_options_seconds)
+    AND 2592000 >= ALL(duration_options_seconds)
+  ),
+  max_members integer NOT NULL CHECK (max_members BETWEEN 1 AND 4),
+  max_concurrency integer NOT NULL CHECK (max_concurrency BETWEEN 1 AND 4),
+  join_window_seconds integer NOT NULL CHECK (join_window_seconds BETWEEN 1 AND 2592000)
+);
+
+CREATE TABLE IF NOT EXISTS cohorts (
+  id uuid PRIMARY KEY,
+  owner_id text NOT NULL,
+  model text NOT NULL,
+  duration_seconds integer NOT NULL,
+  member_count integer NOT NULL,
+  concurrency integer NOT NULL,
+  invite_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL,
+  join_expires_at timestamptz NOT NULL,
+  starts_at timestamptz,
+  expires_at timestamptz,
+  failure_code text,
+  state text NOT NULL DEFAULT 'open'
+    CHECK (state IN ('open', 'queued', 'starting', 'active', 'ending', 'ended', 'failed'))
+);
+
+CREATE INDEX IF NOT EXISTS cohorts_owner_idx ON cohorts (owner_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS members (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cohort_id uuid NOT NULL REFERENCES cohorts,
+  email text NOT NULL,
+  receipt_hash text NOT NULL UNIQUE,
+  verification_hash text UNIQUE,
+  joined_at timestamptz NOT NULL,
+  confirmed_at timestamptz,
+  claim_hash text UNIQUE,
+  credential text,
+  claimed_at timestamptz,
+  UNIQUE (cohort_id, email),
+  UNIQUE (cohort_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cohort_id uuid NOT NULL REFERENCES cohorts,
+  member_id uuid,
+  kind text NOT NULL CHECK (kind IN ('confirm', 'activate', 'notify', 'teardown')),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  valid_until timestamptz,
+  submitted_at timestamptz,
+  runner_allowance_id uuid,
+  probe_pod_id text,
+  probe_access_until timestamptz,
+  worker_id text,
+  lease_token uuid,
+  lease_until timestamptz,
+  attempts integer NOT NULL DEFAULT 0,
+  last_code text,
+  hold_at timestamptz,
+  completed_at timestamptz,
+  FOREIGN KEY (cohort_id, member_id) REFERENCES members (cohort_id, id),
+  CHECK ((member_id IS NOT NULL) = (kind IN ('confirm', 'notify'))),
+  CHECK ((probe_pod_id IS NULL) = (probe_access_until IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_cohort_unique
+  ON jobs (cohort_id, kind) WHERE member_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_member_unique
+  ON jobs (member_id, kind) WHERE member_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_available_idx
+  ON jobs (available_at) WHERE completed_at IS NULL AND hold_at IS NULL;
+CREATE INDEX IF NOT EXISTS jobs_cohort_idx ON jobs (cohort_id);
+
+CREATE TABLE IF NOT EXISTS capacity (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  cohort_id uuid REFERENCES cohorts
+);
+INSERT INTO capacity DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+CREATE OR REPLACE FUNCTION valid_hash(input text)
+RETURNS boolean LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, pg_temp
+AS $$ SELECT coalesce(input ~ '^[0-9a-f]{64}$', false) $$;
+
+CREATE OR REPLACE FUNCTION valid_code(input text)
+RETURNS boolean LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, pg_temp
+AS $$ SELECT coalesce(input ~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$', false) $$;
+
+CREATE OR REPLACE FUNCTION public_status(c cohorts)
+RETURNS jsonb LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT jsonb_build_object(
+    'id', c.id, 'model', c.model, 'durationSeconds', c.duration_seconds,
+    'memberCount', c.member_count, 'concurrency', c.concurrency, 'state', c.state,
+    'joinExpiresAt', c.join_expires_at, 'startsAt', c.starts_at, 'expiresAt', c.expires_at,
+    'joinedCount', count(m.id), 'confirmedCount', count(m.confirmed_at)
+  )
+  FROM members m WHERE m.cohort_id = c.id
+$body$;
+
+CREATE OR REPLACE FUNCTION private_status(c cohorts)
+RETURNS jsonb LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT public_status(c) || jsonb_build_object(
+    'members', coalesce(
+      (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email, 'confirmedAt', m.confirmed_at)
+                        ORDER BY m.joined_at, m.id) FROM members m WHERE m.cohort_id = c.id),
+      '[]'::jsonb
+    ),
+    'attentionCode', coalesce(
+      (SELECT j.last_code FROM jobs j WHERE j.cohort_id = c.id AND j.hold_at IS NOT NULL
+       AND j.completed_at IS NULL AND (j.valid_until IS NULL OR j.valid_until > clock_timestamp())
+       ORDER BY j.hold_at LIMIT 1),
+      c.failure_code
+    )
+  )
+$body$;
+
+CREATE OR REPLACE FUNCTION receipt_status(c cohorts, m members)
+RETURNS jsonb LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT (public_status(c) - 'id') || jsonb_build_object(
+    'cohortId', c.id, 'confirmedAt', m.confirmed_at, 'claimedAt', m.claimed_at,
+    'deliveryState', (
+      SELECT CASE
+        WHEN j.completed_at IS NOT NULL THEN 'sent'
+        WHEN j.hold_at IS NOT NULL THEN 'needs_attention'
+        ELSE 'pending'
+      END
+      FROM jobs j WHERE j.member_id = m.id AND j.kind = 'notify'
+        AND (j.completed_at IS NOT NULL OR j.valid_until > clock_timestamp())
+    )
+  )
+$body$;
+
+CREATE OR REPLACE FUNCTION offerings()
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'model', o.model, 'durationOptionsSeconds', o.duration_options_seconds,
+    'maxMembers', o.max_members, 'maxConcurrency', o.max_concurrency,
+    'joinWindowSeconds', o.join_window_seconds
+  )), '[]'::jsonb) FROM offer o
+$body$;
+
+CREATE OR REPLACE FUNCTION cohort_status(text, uuid)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT private_status(c) FROM cohorts c WHERE c.owner_id = $1 AND c.id = $2
+$body$;
+
+CREATE OR REPLACE FUNCTION list_cohorts(text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT coalesce(jsonb_agg(private_status(c) ORDER BY c.created_at DESC, c.id), '[]'::jsonb)
+  FROM cohorts c WHERE c.owner_id = $1
+$body$;
+
+CREATE OR REPLACE FUNCTION create_cohort(text, uuid, text, integer, integer, integer, text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  supported offer%ROWTYPE;
+  c cohorts%ROWTYPE;
+  created timestamptz := clock_timestamp();
+BEGIN
+  IF $1 IS NULL OR $1 !~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'
+     OR $2 IS NULL OR NOT valid_hash($7) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid cohort identity';
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = $2;
+  IF FOUND THEN
+    IF (c.owner_id, c.model, c.duration_seconds, c.member_count, c.concurrency, c.invite_hash)
+       IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7) THEN
+      RETURN private_status(c);
+    END IF;
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
+  END IF;
+
+  SELECT * INTO supported FROM offer;
+  IF NOT FOUND OR $3 IS DISTINCT FROM supported.model
+     OR $4 IS NULL OR NOT ($4 = ANY(supported.duration_options_seconds))
+     OR $5 IS NULL OR $5 NOT BETWEEN 1 AND supported.max_members
+     OR $6 IS NULL OR $6 NOT BETWEEN 1 AND supported.max_concurrency OR $6 <> $5 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Unsupported cohort offer';
+  END IF;
+
+  INSERT INTO cohorts (id, owner_id, model, duration_seconds, member_count, concurrency, invite_hash,
+                       created_at, join_expires_at)
+  VALUES ($2, $1, $3, $4, $5, $6, $7, created, created + make_interval(secs => supported.join_window_seconds))
+  ON CONFLICT DO NOTHING RETURNING * INTO c;
+
+  IF NOT FOUND THEN
+    SELECT * INTO c FROM cohorts WHERE id = $2;
+    IF NOT FOUND OR (c.owner_id, c.model, c.duration_seconds, c.member_count, c.concurrency, c.invite_hash)
+       IS DISTINCT FROM ($1, $3, $4, $5, $6, $7) THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
+    END IF;
+  END IF;
+  RETURN private_status(c);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION invite_status(text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT public_status(c) FROM cohorts c
+  WHERE valid_hash($1) AND c.invite_hash = $1 AND c.join_expires_at > clock_timestamp()
+$body$;
+
+CREATE OR REPLACE FUNCTION member_status(text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT receipt_status(c, m)
+  FROM members m JOIN cohorts c ON c.id = m.cohort_id
+  WHERE valid_hash($1) AND m.receipt_hash = $1
+$body$;
+
+CREATE OR REPLACE FUNCTION join_cohort(text, text, text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+  normalized_email text := lower(btrim($2) COLLATE "C");
+  joined timestamptz;
+BEGIN
+  IF NOT valid_hash($1) OR NOT valid_hash($3) OR normalized_email IS NULL
+     OR octet_length(normalized_email) > 254 OR length(split_part(normalized_email, '@', 1)) > 64
+     OR normalized_email !~ $email$^[a-z0-9][a-z0-9.!#$%&'*+/=?^_`{|}~-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$$email$ THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid signup';
+  END IF;
+
+  SELECT * INTO c FROM cohorts WHERE invite_hash = $1 FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Invitation unavailable';
+  END IF;
+  SELECT * INTO m FROM members WHERE cohort_id = c.id AND email = normalized_email;
+  IF FOUND AND m.receipt_hash = $3 THEN
+    RETURN receipt_status(c, m);
+  END IF;
+
+  joined := clock_timestamp();
+  IF c.state <> 'open' OR c.join_expires_at <= joined THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Signup is closed';
+  END IF;
+
+  -- A repeated address responds like a fresh signup and cannot trigger more mail.
+  IF NOT FOUND THEN
+    IF (SELECT count(*) FROM members WHERE cohort_id = c.id) >= greatest(8, 4 * c.member_count) THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Invitation signup limit reached';
+    END IF;
+    INSERT INTO members (cohort_id, email, receipt_hash, joined_at)
+    VALUES (c.id, normalized_email, $3, joined)
+    ON CONFLICT (receipt_hash) DO NOTHING RETURNING * INTO m;
+
+    IF m.id IS NOT NULL THEN
+      INSERT INTO jobs (cohort_id, member_id, kind, valid_until)
+      VALUES (c.id, m.id, 'confirm', least(c.join_expires_at, joined + interval '24 hours'));
+    END IF;
+  END IF;
+  RETURN receipt_status(c, NULL::members);
+END
+$body$;
+
+-- This is the admission transition. A payment integration can replace the
+-- confirmation prerequisite here while keeping the locked threshold update.
+CREATE OR REPLACE FUNCTION confirm_contact(text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+  admitted timestamptz;
+BEGIN
+  SELECT * INTO m FROM members WHERE valid_hash($1) AND verification_hash = $1;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
+  SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
+  admitted := clock_timestamp();
+  IF NOT EXISTS (
+    SELECT FROM jobs WHERE kind = 'confirm' AND member_id = m.id AND valid_until > admitted
+  ) THEN
+    RETURN NULL;
+  END IF;
+  IF m.confirmed_at IS NOT NULL THEN
+    RETURN receipt_status(c, m);
+  END IF;
+  IF c.state <> 'open' OR c.join_expires_at <= admitted THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Signup is closed';
+  END IF;
+
+  UPDATE members SET confirmed_at = admitted WHERE id = m.id RETURNING * INTO m;
+  IF (SELECT count(confirmed_at) FROM members WHERE cohort_id = c.id) = c.member_count THEN
+    UPDATE cohorts SET state = 'queued' WHERE id = c.id RETURNING * INTO c;
+    INSERT INTO jobs (cohort_id, kind) VALUES (c.id, 'activate');
+  END IF;
+  RETURN receipt_status(c, m);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION redeem_claim(text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  sealed text;
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+BEGIN
+  SELECT * INTO m FROM members WHERE valid_hash($1) AND claim_hash = $1;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
+  SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
+  IF m.claim_hash IS DISTINCT FROM $1 OR m.credential IS NULL
+     OR c.state <> 'active' OR c.expires_at <= clock_timestamp() THEN
+    RETURN NULL;
+  END IF;
+
+  sealed := m.credential;
+  UPDATE members SET credential = NULL, claim_hash = NULL, claimed_at = clock_timestamp() WHERE id = m.id;
+  RETURN jsonb_build_object('cohortId', c.id, 'memberId', m.id, 'model', c.model, 'credential', sealed);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION claim_job(text, integer)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  holder uuid;
+  activation_id uuid;
+  allowance_id uuid;
+  j jobs%ROWTYPE;
+  c cohorts%ROWTYPE;
+  claimed timestamptz;
+BEGIN
+  IF $1 IS NULL OR $1 !~ '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$'
+     OR $2 IS NULL OR $2 NOT BETWEEN 1 AND 900 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid worker lease';
+  END IF;
+
+  SELECT cohort_id INTO holder FROM capacity WHERE singleton FOR UPDATE;
+  claimed := clock_timestamp();
+
+  SELECT q.* INTO j
+  FROM jobs q JOIN cohorts cohort ON cohort.id = q.cohort_id
+  WHERE q.completed_at IS NULL AND q.hold_at IS NULL AND q.available_at <= claimed
+    AND (q.lease_until IS NULL OR q.lease_until <= claimed)
+    AND (q.valid_until IS NULL OR q.valid_until > claimed)
+    AND CASE q.kind
+      WHEN 'confirm' THEN cohort.state = 'open' AND cohort.join_expires_at > claimed AND q.attempts < 3
+        AND EXISTS (SELECT FROM members m WHERE m.id = q.member_id AND m.confirmed_at IS NULL)
+      WHEN 'activate' THEN (holder IS NULL OR holder = cohort.id)
+        AND cohort.state IN ('queued', 'starting')
+      WHEN 'notify' THEN cohort.state = 'active'
+      WHEN 'teardown' THEN holder = cohort.id AND cohort.state IN ('active', 'ending')
+    END
+  ORDER BY CASE q.kind WHEN 'teardown' THEN 0 WHEN 'activate' THEN 1 ELSE 2 END, q.available_at, q.id
+  LIMIT 1 FOR UPDATE OF q SKIP LOCKED;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  UPDATE jobs
+  SET lease_token = gen_random_uuid(), lease_until = claimed + make_interval(secs => $2),
+      worker_id = $1, attempts = attempts + 1
+  WHERE id = j.id RETURNING * INTO j;
+
+  IF j.kind = 'activate' THEN
+    UPDATE capacity SET cohort_id = j.cohort_id WHERE singleton;
+    UPDATE cohorts SET state = 'starting' WHERE id = j.cohort_id;
+  ELSIF j.kind = 'teardown' THEN
+    UPDATE cohorts SET state = 'ending' WHERE id = j.cohort_id;
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = j.cohort_id;
+  SELECT q.id, q.runner_allowance_id INTO activation_id, allowance_id
+  FROM jobs q WHERE q.cohort_id = c.id AND q.kind = 'activate';
+
+  RETURN jsonb_build_object(
+    'id', j.id, 'kind', j.kind, 'leaseToken', j.lease_token, 'attempt', j.attempts,
+    'createdAt', j.created_at, 'submittedAt', j.submitted_at, 'probePodId', j.probe_pod_id,
+    'probeAccessUntil', j.probe_access_until, 'validUntil', j.valid_until,
+    'expiresAt', c.expires_at,
+    'activationJobId', activation_id, 'runnerAllowanceId', allowance_id,
+    'cohort', jsonb_build_object('id', c.id, 'ownerId', c.owner_id, 'model', c.model,
+                                 'durationSeconds', c.duration_seconds,
+                                 'memberCount', c.member_count, 'concurrency', c.concurrency),
+    'members', coalesce((
+      SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email) ORDER BY m.id)
+      FROM members m WHERE m.cohort_id = c.id
+        AND (m.id = j.member_id OR (j.member_id IS NULL AND m.confirmed_at IS NOT NULL))
+    ), '[]'::jsonb)
+  );
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION locked_job(uuid, uuid)
+RETURNS jobs LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  WITH locked AS MATERIALIZED (
+    SELECT j AS job, j.lease_until
+    FROM jobs j
+    WHERE id = $1 AND lease_token = $2 AND completed_at IS NULL AND hold_at IS NULL
+      AND lease_until > clock_timestamp()
+    FOR UPDATE
+  )
+  -- The deadline can pass while PostgreSQL waits for the row lock.
+  SELECT job FROM locked WHERE lease_until > clock_timestamp()
+$body$;
+
+CREATE OR REPLACE FUNCTION renew_lease(uuid, uuid, integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+BEGIN
+  IF $3 IS NULL OR $3 NOT BETWEEN 1 AND 900 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid worker lease';
+  END IF;
+  IF j.id IS NULL THEN
+    RETURN false;
+  END IF;
+  UPDATE jobs SET lease_until = clock_timestamp() + make_interval(secs => $3) WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION retry_job(uuid, uuid, text, integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+  ready timestamptz;
+BEGIN
+  IF NOT valid_code($3) OR $4 IS NULL OR $4 NOT BETWEEN 0 AND 86400 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid retry';
+  END IF;
+  IF j.id IS NULL THEN
+    RETURN false;
+  END IF;
+  ready := clock_timestamp() + make_interval(secs => $4);
+  UPDATE jobs
+  SET lease_token = NULL, lease_until = NULL, last_code = $3, available_at = ready,
+      hold_at = CASE WHEN j.kind = 'confirm' AND j.attempts >= 3 THEN clock_timestamp() END
+  WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION quarantine_job(uuid, uuid, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+BEGIN
+  IF NOT valid_code($3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid hold code';
+  END IF;
+  IF j.id IS NULL THEN
+    RETURN false;
+  END IF;
+  UPDATE jobs
+  SET hold_at = clock_timestamp(), last_code = $3, lease_token = NULL, lease_until = NULL
+  WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION resume_job(uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+BEGIN
+  UPDATE jobs
+  SET hold_at = NULL, available_at = clock_timestamp()
+  WHERE id = $1 AND hold_at IS NOT NULL AND completed_at IS NULL
+    AND (valid_until IS NULL OR valid_until > clock_timestamp())
+    AND (kind <> 'confirm' OR attempts < 3);
+  RETURN FOUND;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION record_verification_hash(uuid, uuid, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+  c cohorts%ROWTYPE;
+BEGIN
+  IF NOT valid_hash($3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid confirmation token hash';
+  END IF;
+  IF j.id IS NULL OR j.kind <> 'confirm' THEN
+    RETURN false;
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = j.cohort_id FOR UPDATE;
+  IF c.state <> 'open' OR least(c.join_expires_at, j.valid_until, j.lease_until) <= clock_timestamp() THEN
+    RETURN false;
+  END IF;
+  UPDATE members SET verification_hash = $3
+  WHERE id = j.member_id AND confirmed_at IS NULL
+    AND (verification_hash IS NULL OR verification_hash = $3);
+  RETURN FOUND;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION record_activation_submission(uuid, uuid, uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+BEGIN
+  IF $3 IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid runner allowance';
+  END IF;
+  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NOT NULL THEN
+    RETURN false;
+  END IF;
+  UPDATE jobs SET submitted_at = clock_timestamp(), runner_allowance_id = $3 WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION record_activation_probe(uuid, uuid, text, timestamptz, integer)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+  duration integer;
+  current_time_ms timestamptz := date_trunc('milliseconds', clock_timestamp());
+  ends timestamptz;
+BEGIN
+  IF $3 IS NULL OR $3 !~ '^[a-z0-9_-]{1,64}$' THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid runner identity';
+  END IF;
+  IF j.id IS NULL OR j.kind <> 'activate' OR j.submitted_at IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF j.probe_pod_id IS NULL THEN
+    SELECT duration_seconds INTO duration FROM cohorts WHERE id = j.cohort_id;
+    ends := current_time_ms + make_interval(secs => duration);
+  ELSIF j.probe_pod_id = $3 AND j.probe_access_until > current_time_ms THEN
+    ends := j.probe_access_until;
+  ELSE
+    RETURN NULL;
+  END IF;
+
+  IF $4 IS NULL OR NOT isfinite($4) OR $5 IS NULL OR $5 NOT BETWEEN 1 AND 3600
+     OR $4 < ends + make_interval(secs => $5) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Runner lease cannot cover the cohort window';
+  END IF;
+  IF j.probe_pod_id IS NULL THEN
+    UPDATE jobs SET probe_pod_id = $3, probe_access_until = ends WHERE id = j.id;
+  END IF;
+  RETURN jsonb_build_object('podId', $3, 'accessUntil', ends);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION complete_activation(uuid, uuid, jsonb, timestamptz, integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+  c cohorts%ROWTYPE;
+  ready_at timestamptz;
+  ends timestamptz := j.probe_access_until;
+BEGIN
+  IF j.id IS NULL OR j.kind <> 'activate' OR ends IS NULL THEN
+    RETURN false;
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = j.cohort_id FOR UPDATE;
+  IF c.state <> 'starting' OR j.lease_until <= clock_timestamp() THEN
+    RETURN false;
+  END IF;
+
+  IF $3 IS NULL OR jsonb_typeof($3) <> 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid activation credentials';
+  END IF;
+  IF jsonb_array_length($3) <> c.member_count OR EXISTS (
+    SELECT FROM jsonb_array_elements($3) item
+    LEFT JOIN members m ON m.id::text = item->>'memberId' AND m.cohort_id = c.id
+    WHERE m.confirmed_at IS NULL OR NOT valid_hash(item->>'claimHash')
+      OR length(coalesce(item->>'credential', '')) NOT BETWEEN 42 AND 723
+      OR item->>'credential' !~ '^v1\.[a-zA-Z0-9_-]+$'
+  ) OR (SELECT count(DISTINCT item->>'memberId') FROM jsonb_array_elements($3) item) <> c.member_count
+    OR (SELECT count(DISTINCT item->>'claimHash') FROM jsonb_array_elements($3) item) <> c.member_count THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid activation credentials';
+  END IF;
+
+  ready_at := clock_timestamp();
+  IF j.lease_until <= ready_at OR ends <= ready_at THEN
+    RETURN false;
+  END IF;
+  IF $4 IS NULL OR NOT isfinite($4) OR $5 IS NULL OR $5 NOT BETWEEN 1 AND 3600
+     OR $4 < ends + make_interval(secs => $5) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Runner lease cannot cover the cohort window';
+  END IF;
+
+  UPDATE members m
+  SET credential = item->>'credential', claim_hash = item->>'claimHash'
+  FROM jsonb_array_elements($3) item
+  WHERE m.cohort_id = c.id AND m.id::text = item->>'memberId';
+
+  INSERT INTO jobs (cohort_id, member_id, kind, valid_until)
+  SELECT c.id, m.id, 'notify', ends FROM members m WHERE m.cohort_id = c.id AND m.confirmed_at IS NOT NULL;
+  INSERT INTO jobs (cohort_id, kind, available_at) VALUES (c.id, 'teardown', ends);
+
+  UPDATE cohorts SET state = 'active', starts_at = ends - make_interval(secs => c.duration_seconds),
+                     expires_at = ends WHERE id = c.id;
+  UPDATE jobs SET completed_at = ready_at, lease_token = NULL, lease_until = NULL WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION fail_activation(uuid, uuid, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+BEGIN
+  IF NOT valid_code($3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid failure code';
+  END IF;
+  IF j.id IS NULL OR j.kind <> 'activate' THEN
+    RETURN false;
+  END IF;
+
+  UPDATE cohorts SET
+    state = CASE WHEN j.submitted_at IS NULL THEN 'failed' ELSE 'ending' END,
+    failure_code = $3 WHERE id = j.cohort_id;
+  UPDATE jobs SET completed_at = clock_timestamp(), lease_token = NULL, lease_until = NULL WHERE id = j.id;
+
+  IF j.submitted_at IS NULL THEN
+    UPDATE capacity SET cohort_id = NULL WHERE singleton AND cohort_id = j.cohort_id;
+  ELSE
+    INSERT INTO jobs (cohort_id, kind) VALUES (j.cohort_id, 'teardown');
+  END IF;
+  RETURN true;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION complete_job(uuid, uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  j jobs%ROWTYPE := locked_job($1, $2);
+BEGIN
+  IF j.id IS NULL OR j.kind = 'activate' THEN
+    RETURN false;
+  END IF;
+
+  IF j.kind = 'teardown' THEN
+    UPDATE cohorts SET state = CASE WHEN failure_code IS NULL THEN 'ended' ELSE 'failed' END
+    WHERE id = j.cohort_id;
+    UPDATE members SET credential = NULL, claim_hash = NULL WHERE cohort_id = j.cohort_id;
+    UPDATE capacity SET cohort_id = NULL WHERE singleton AND cohort_id = j.cohort_id;
+  END IF;
+
+  UPDATE jobs SET completed_at = clock_timestamp(), lease_token = NULL, lease_until = NULL WHERE id = j.id;
+  RETURN true;
+END
+$body$;
+
+GRANT EXECUTE ON FUNCTION
+  offerings(), list_cohorts(text), cohort_status(text, uuid),
+  create_cohort(text, uuid, text, integer, integer, integer, text),
+  invite_status(text), join_cohort(text, text, text), member_status(text),
+  confirm_contact(text), redeem_claim(text)
+TO tabehodai_cohort_web;
+
+GRANT EXECUTE ON FUNCTION
+  claim_job(text, integer), renew_lease(uuid, uuid, integer), retry_job(uuid, uuid, text, integer),
+  quarantine_job(uuid, uuid, text), resume_job(uuid), record_verification_hash(uuid, uuid, text),
+  record_activation_submission(uuid, uuid, uuid), record_activation_probe(uuid, uuid, text, timestamptz, integer),
+  complete_activation(uuid, uuid, jsonb, timestamptz, integer),
+  fail_activation(uuid, uuid, text), complete_job(uuid, uuid)
+TO tabehodai_cohort_worker;
+
+COMMIT;

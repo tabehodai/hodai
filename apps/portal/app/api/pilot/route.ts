@@ -1,0 +1,216 @@
+import { NextResponse, type NextRequest } from "next/server";
+
+import type { Cohort, Invite, Member, Offering } from "../../../lib/cohort-pilot";
+import {
+  authenticateOrganizer,
+  inviteToken,
+  issueMemberSeed,
+  markSignup,
+  memberSeed,
+  organizerId,
+  pilotEnabled,
+  pilotOrigin,
+  receiptHash,
+  setOrganizer,
+  submittedSignup,
+  TOKEN,
+  tokenHash,
+  UUID,
+} from "../../../lib/cohort-session";
+import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
+
+type PrivateCohort = Omit<Cohort, "inviteUrl">;
+type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
+
+function publicRecord<T extends Invite | Member>(value: PublicRecord<T>) {
+  const { joinedCount: _, ...safe } = value;
+  return safe;
+}
+
+async function findInvite(token: string) {
+  const invite = await cohortQuery<PublicRecord<Invite> | null>("invite_status($1::text)", [tokenHash(token)]);
+  return invite && publicRecord(invite);
+}
+
+async function findMember(seed: string, cohortId: string) {
+  const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
+  return member && publicRecord(member);
+}
+
+function reply(data: unknown, status = 200) {
+  return NextResponse.json(data, { status, headers: { "Cache-Control": "private, no-store" } });
+}
+
+function fail(error: string, status: number) {
+  return reply({ error }, status);
+}
+
+async function input(request: Request): Promise<Record<string, unknown> | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let size = 0;
+    let text = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 1024) {
+        await reader.cancel();
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(text + decoder.decode());
+    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function shareLink(cohort: PrivateCohort): Cohort {
+  return { ...cohort, inviteUrl: pilotOrigin() + "/pilot/join#invite=" + inviteToken(cohort.id) };
+}
+
+function boundedInteger(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value < 2 ** 31;
+}
+
+async function organizerRequest(request: NextRequest, body: Record<string, unknown>) {
+  const owner = organizerId(request);
+  if (!owner) return fail("Sign in to manage your cohorts.", 401);
+
+  if (body.action === "organizer") {
+    const [offerings, cohorts] = await Promise.all([
+      cohortQuery<Offering[]>("offerings()"),
+      cohortQuery<PrivateCohort[]>("list_cohorts($1::text)", [owner]),
+    ]);
+    return reply({ ownerId: owner, offerings, cohorts: cohorts.map(shareLink) });
+  }
+
+  const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency } = body;
+  if (ownerId !== owner) return fail("The signed-in organizer changed. Refresh status before creating a cohort.", 409);
+  if (typeof cohortId !== "string" || !UUID.test(cohortId) ||
+      typeof model !== "string" || !/^[a-zA-Z0-9_.:/-]{1,128}$/.test(model) ||
+      ![durationSeconds, memberCount, concurrency].every(boundedInteger)) {
+    return fail("Choose an offered model, duration, seat count, and concurrency.", 400);
+  }
+
+  const created = await cohortQuery<PrivateCohort>(
+    "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
+    [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId))],
+  );
+  return reply(shareLink(created), 201);
+}
+
+async function inviteRequest(request: NextRequest, body: Record<string, unknown>) {
+  const { token, email } = body;
+  if (typeof token !== "string" || !TOKEN.test(token)) return fail("This signup link is unavailable.", 404);
+
+  const invite = await findInvite(token);
+  if (!invite) return fail("This signup link is unavailable.", 404);
+
+  const seed = memberSeed(request);
+  if (body.action === "invite") {
+    const hasSignup = seed && (submittedSignup(request, invite.id, seed) || await findMember(seed, invite.id));
+    const response = reply({ invite, hasSignup: Boolean(hasSignup) });
+    if (!seed) issueMemberSeed(response);
+    return response;
+  }
+  if (!seed) return fail("Reopen your signup link with cookies enabled.", 400);
+  if (typeof email !== "string" || email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    return fail("Enter a valid email address.", 400);
+  }
+  const member = await cohortQuery<PublicRecord<Member>>("join_cohort($1::text, $2::text, $3::text)", [
+    tokenHash(token), email.trim(), receiptHash(seed, invite.id),
+  ]);
+  const response = reply(publicRecord(member));
+  markSignup(response, invite.id, seed);
+  return response;
+}
+
+function dbCode(error: unknown): string {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : "";
+}
+
+export async function POST(request: NextRequest) {
+  if (!pilotEnabled()) return fail("The cohort pilot is unavailable.", 404);
+
+  try {
+    if (request.headers.get("origin") !== pilotOrigin()) return fail("Open the pilot portal to continue.", 403);
+    if (request.headers.get("content-type") !== "application/json") return fail("Open the pilot portal to continue.", 415);
+
+    const body = await input(request);
+    if (!body) return fail("The pilot form could not be read.", 400);
+
+    switch (body.action) {
+      case "sign-in": {
+        const owner = authenticateOrganizer(body.ownerId, body.password);
+        if (!owner) return fail("The organizer ID or password is incorrect.", 401);
+        const response = reply({ signedIn: true });
+        setOrganizer(response, owner);
+        return response;
+      }
+      case "sign-out": {
+        const response = reply({ signedIn: false });
+        setOrganizer(response, null);
+        return response;
+      }
+      case "organizer":
+      case "create":
+        return await organizerRequest(request, body);
+      case "invite":
+      case "join":
+        return await inviteRequest(request, body);
+      case "member": {
+        const seed = memberSeed(request);
+        const { cohortId } = body;
+        if (seed && typeof cohortId === "string" && UUID.test(cohortId)) {
+          const member = await findMember(seed, cohortId);
+          if (member) return reply(member);
+
+          // A duplicate-address signup still gets a pending view. It never sees
+          // the other receipt's confirmation, delivery, or claim state.
+          if (submittedSignup(request, cohortId, seed)) {
+            const invite = await findInvite(inviteToken(cohortId));
+            if (invite) {
+              const { id, ...facts } = invite;
+              return reply({ ...facts, cohortId: id, confirmedAt: null, claimedAt: null, deliveryState: null } satisfies Member);
+            }
+          }
+        }
+        return fail("Open the signup status in the browser where you first joined.", 404);
+      }
+      case "confirm-contact": {
+        const { token } = body;
+        if (typeof token !== "string" || !TOKEN.test(token)) return fail("This confirmation link is unavailable.", 404);
+        const member = await cohortQuery<PublicRecord<Member> | null>("confirm_contact($1::text)", [tokenHash(token)]);
+        return member ? reply(publicRecord(member)) : fail("This confirmation link is unavailable or has expired.", 404);
+      }
+      case "claim": {
+        const { token } = body;
+        if (typeof token !== "string" || !TOKEN.test(token)) return fail("This key link is unavailable.", 404);
+        const claim = await redeemClaim(tokenHash(token));
+        return claim ? reply(claim) : fail("This key link has expired or has already been used.", 404);
+      }
+      default:
+        return fail("The pilot action is unavailable.", 400);
+    }
+  } catch (error) {
+    switch (dbCode(error)) {
+      case "TH400": return fail("Check the form fields and try again.", 400);
+      case "TH404": return fail("This pilot link is unavailable.", 404);
+      case "TH409": return fail("This cohort cannot accept that request. Refresh the status and try again.", 409);
+      case "TH410": return fail("This pilot link has expired or the cohort is closed.", 410);
+      case "TH422": return fail("This model, duration, or limit is no longer available. Refresh the cohort options.", 422);
+      case "23505": return fail("This request conflicts with an existing cohort or signup.", 409);
+      default: return fail("The pilot is temporarily unavailable. Try again shortly.", 503);
+    }
+  }
+}

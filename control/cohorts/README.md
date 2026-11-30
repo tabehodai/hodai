@@ -1,0 +1,71 @@
+# Cohort control v1
+
+Install the schema into PostgreSQL as a database administrator.
+
+```sh
+psql -X -f control/cohorts/install.sql
+```
+
+The install leaves cohort creation disabled. The operator configures one offer. Choose durations supported by the worker's runner lease after allowing time for startup and teardown.
+
+```sql
+INSERT INTO tabehodai_cohort.offer
+  (model, duration_options_seconds, max_members, max_concurrency, join_window_seconds)
+VALUES ('swift-flash-next-cohort', ARRAY[3600], 4, 4, 86400);
+```
+
+Each confirmed member gets one concurrent request. The cohort's shared concurrency must equal its member count, up to four. One cohort can hold the dedicated runner at a time. Other cohorts can sign up while the runner is occupied and queue when they reach their target.
+
+Use separate database logins for the portal and worker. Grant the portal `tabehodai_cohort_web` and the worker `tabehodai_cohort_worker`. Both roles can execute their functions and have no direct table access. Grant database connection access as needed. Configure the login roles to omit bind values from database logs. Keep mail addresses, token hashes, and encrypted credentials out of application logs.
+
+## Portal functions
+
+Call the functions with bound parameters from the server. The portal authenticates organizers and supplies their stable identity. Share links use an unguessable secret, and member receipts use a separate random browser secret. The portal and worker pass lowercase SHA-256 hex digests of all tokens.
+
+| Function in `tabehodai_cohort` | Result |
+| --- | --- |
+| `offerings()` | Array with zero or one offer. An offer contains `model`, `durationOptionsSeconds`, `maxMembers`, `maxConcurrency` and `joinWindowSeconds`. |
+| `create_cohort(text, uuid, text, integer, integer, integer, text)` | Takes organizer ID, cohort ID, model, duration in seconds, seat count, shared concurrency and invite hash. Returns private status. Retrying with the same arguments returns the existing cohort. |
+| `cohort_status(text, uuid)` | Private status by organizer ID and cohort ID. |
+| `list_cohorts(text)` | Array of private statuses for the organizer. |
+| `invite_status(text)` | Public status by unexpired invite hash. |
+| `join_cohort(text, text, text)` | Takes invite hash, email and receipt hash. Returns receipt status and enqueues verification for a new address. |
+| `member_status(text)` | Receipt status by receipt hash. |
+| `confirm_contact(text)` | Admits the member by verification hash. Replaying a valid proof returns the same receipt status. An unknown or expired proof returns null. |
+| `redeem_claim(text)` | One-time access by claim hash. Returns `{cohortId, memberId, model, credential}` or null. Decrypt in the same transaction, then commit before returning the key. |
+
+Status contains `id`, `model`, `durationSeconds`, `memberCount`, `concurrency`, `state`, `joinExpiresAt`, `startsAt`, `expiresAt`, `joinedCount` and `confirmedCount`. Private status also contains `attentionCode` and `members` with `id`, `email` and `confirmedAt`. Receipt status uses `cohortId` in place of `id` and includes `confirmedAt`, `claimedAt` and `deliveryState`. Times are ISO strings or null. Delivery state is `pending`, `sent`, `needs_attention` or null. Cohort state is `open`, `queued`, `starting`, `active`, `ending`, `ended` or `failed`.
+
+A missing or inaccessible status returns null. Mutation errors use `TH400` for invalid input, `TH404` for unknown invite, `TH409` for a conflict or signup limit, `TH410` for closed signup and `TH422` for an unsupported offer.
+
+The organizer collects funds outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition also queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.
+
+## Worker functions
+
+Use the job ID as the durable identity and supply the current lease token with each mutation. A false result means the transition did not apply. The worker owns the provider calls, scoped key management, and mail delivery.
+
+| Function in `tabehodai_cohort` | Purpose |
+| --- | --- |
+| `claim_job(text, integer)` | Takes worker ID and lease seconds. Returns a job or null. |
+| `renew_lease(uuid, uuid, integer)` | Extends a live lease. |
+| `record_verification_hash(uuid, uuid, text)` | Records a stable token hash before sending contact verification. |
+| `record_activation_submission(uuid, uuid, uuid)` | Records submission intent once, along with the runner allowance ID. After this commits, recover the same provider request on retry. |
+| `record_activation_probe(uuid, uuid, text, timestamptz, integer)` | Takes the activation job and lease IDs, pod ID, runner expiry and teardown grace in seconds. After the smoke key is revoked, records the probed runner and freezes the access deadline. Returns `{podId, accessUntil}` or null. A successful replay returns the same deadline. |
+| `complete_activation(uuid, uuid, jsonb, timestamptz, integer)` | Takes results as an array of `{memberId, credential, claimHash}`, the runner's expiry and teardown grace in seconds. Makes the cohort active using the frozen deadline, queues one notice per member and schedules teardown. Both probe and completion raise `TH422` if the runner lease cannot cover the window plus grace. |
+| `complete_job(uuid, uuid)` | Acknowledges a verification or access notice. For teardown, call after removing access and stopping the runner, then the database releases capacity. |
+| `retry_job(uuid, uuid, text, integer)` | Takes a safe status code and retry delay in seconds. |
+| `quarantine_job(uuid, uuid, text)` | Takes a safe status code and holds the job for operator intervention. |
+| `resume_job(uuid)` | Requeues a held job within its delivery window and retry limit. |
+| `fail_activation(uuid, uuid, text)` | Records a safe status code. Queues cleanup if submission intent was recorded. |
+
+A claimed job contains `id`, `leaseToken`, `kind`, `attempt`, `createdAt`, `submittedAt`, `probePodId`, `probeAccessUntil`, `validUntil`, `expiresAt`, `activationJobId`, `runnerAllowanceId`, `cohort` and `members`. Kinds are `confirm`, `activate`, `notify` and `teardown`. The cohort fields are `id`, `ownerId`, `model`, `durationSeconds`, `memberCount` and `concurrency`. Members contain `{id, email}`. Mail jobs receive one recipient and a delivery deadline. Activation and teardown receive the confirmed roster. An expired lease can be claimed with a new token. Retried runner work keeps the original capacity reservation until teardown completes.
+
+The cohort window starts at the recorded probe. Member key issuance uses the absolute deadline from that probe, including after retries. The gateway enforces its key deadline independently of the worker. Only a completed issuance enables claims and notices.
+
+`credentials.mjs` binds each encrypted gateway key to its cohort and member IDs. Use the same 32-byte wrapping key in the worker and portal, encoded as 64 hex characters. The worker seals with `sealCredential(wrappingKey, {cohortId, memberId, key})`. The portal opens the envelope with `openCredential(wrappingKey, redemption)`.
+
+Run the focused tests in a disposable PostgreSQL cluster.
+
+```sh
+pg_virtualenv node --test control/cohorts/cohorts.test.mjs
+```
