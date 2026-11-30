@@ -210,7 +210,7 @@
             </section>
 
             <section>
-                <h2>Five guaranteed slots</h2>
+                <h2>Five slots: the original design target</h2>
                 <p>
                     Most agent wall-clock is tool execution. (You are unit
                     testing, right?) An agent that is running tests or reading
@@ -223,6 +223,11 @@
 <b>slots</b>       300 streams / 30% duty              ~ 900 open sessions
 <b>per friend</b>  900 / 50, with headroom             = 5 published, queue behind
 <b>agents</b>      5 slots / 30% duty                  ~ 8-10 agents kept busy</pre>
+                <p class="caveat">
+                    This is an early design target, not a current guarantee.
+                    The pilot allows one concurrent request per friend and up
+                    to four friends per cohort.
+                </p>
                 <p>
                     Felt latency is time-to-first-token after each tool result,
                     so the prefix-cache hit rate is the user experience. Rate
@@ -291,14 +296,15 @@
             </section>
 
             <section>
-                <h2>Encrypted per-key cache</h2>
+                <h2>Planned encrypted per-key cache</h2>
                 <p>
-                    Prefix-cache hashes are salted per tenant, so another
-                    friend's request can't hit or timing-probe your cached
-                    prompt. Disk-tier KV blobs are encrypted under a
-                    key derived from your API key. Revoke your API key and the
-                    blobs are unreadable. Pre-load your codebase once and reuse
-                    it across sessions.
+                    The design goal is to salt prefix-cache hashes per tenant
+                    and encrypt disk-tier KV blobs with per-key material, so
+                    friends can reuse a pre-loaded codebase without sharing
+                    cached prompts. This cache design has not been implemented
+                    in this repository. The pilot separately encrypts saved
+                    gateway API-key credentials; that does not establish KV
+                    isolation or what happens to cached data after access ends.
                 </p>
                 <p class="note">
                     Analytics record counts, token totals, latency, and
