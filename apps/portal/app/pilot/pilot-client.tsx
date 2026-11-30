@@ -132,15 +132,16 @@ export function CohortFacts({ cohort, progress }: {
     <dl className="pilot-facts">
       <div><dt>{recruiting ? "Planned model" : "Model"}</dt><dd><code>{cohort.model}</code></dd></div>
       <div><dt>{recruiting ? "Planned duration" : "Duration"}</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
-      <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
+      <div><dt>{cohort.commitmentPlan ? "Existing pilot seats" : recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
         ? `${checkout.paidCount} of ${cohort.memberCount} test payments recorded`
         : recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
       {cohort.interestLimit !== undefined && <div><dt>Planning signup limit</dt><dd>{cohort.interestLimit}</dd></div>}
+      {cohort.commitmentPlan && <div><dt>Proposed planning spots</dt><dd>{cohort.commitmentPlan.tiers.reduce((sum, tier) => sum + tier.spots, 0)}</dd></div>}
       {recruiting && progress?.interestCount !== undefined && (
         <div><dt>Interest signups</dt><dd>{progress.interestCount}</dd></div>
       )}
       {checkout && <div><dt>Test price per seat</dt><dd>{testPriceLabel(checkout)}</dd></div>}
-      <div><dt>{recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
+      <div><dt>{cohort.commitmentPlan ? "Existing pilot concurrent requests" : recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
       {progress ? (
         <div><dt>Signup deadline</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
       ) : cohort.state === "open" && (

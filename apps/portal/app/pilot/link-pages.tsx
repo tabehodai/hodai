@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 
 import { cohortLinkPrefix } from "../../../../control/cohorts/link-paths.mjs";
 import type { Claim, FriendSignupStatus, Invite, Member } from "../../lib/cohort-pilot";
+import { FriendCommitmentPlan, PlanSummary, SelectTier } from "./commitment-plan";
 import { FriendPeakHours, PublicPeakHours } from "./peak-hours";
 import { CohortFacts, CopyValue, DateTime, Intro, MemberView, PilotError, canJoin, canStartTestCheckout, pilotAction, problem, useLinkToken } from "./pilot-client";
 
@@ -44,12 +45,16 @@ function SignupLink({ token }: { token?: string | null }) {
     event.preventDefault();
     if (saving) return;
     const fields = new FormData(event.currentTarget);
+    const plan = signup?.invite.commitmentPlan;
     setSaving(true);
     setError("");
     try {
-      const member = await pilotAction<Member>("join", { token, email: fields.get("email") });
+      const member = await pilotAction<Member>("join", { token, email: fields.get("email"),
+        ...(plan && { planId: plan.planId, tierId: Number(fields.get("tier")) }),
+      });
       window.location.assign(signupStatusPath(member.cohortId));
     } catch (cause) {
+      if (!plan && cause instanceof PilotError && cause.status === 409) await load();
       setError(problem(cause));
     } finally {
       setSaving(false);
@@ -57,6 +62,7 @@ function SignupLink({ token }: { token?: string | null }) {
   }
 
   const testCheckout = signup?.invite.testCheckout;
+  const plan = signup?.invite.commitmentPlan;
   const open = signup && (testCheckout ? canStartTestCheckout(signup.invite) : canJoin(signup.invite));
   const recruiting = signup?.invite.fundingApproved === false && !testCheckout;
   return (
@@ -65,7 +71,7 @@ function SignupLink({ token }: { token?: string | null }) {
         {signup && open && !signup.hasSignup && (testCheckout
           ? "Reserve one seat and try Stripe checkout with a test card."
           : recruiting
-          ? signup.invite.peakPlan?.acceptingVotes
+          ? plan ? "Choose one of your organizer’s proposed tiers." : signup.invite.peakPlan?.acceptingVotes
             ? "Register your interest to tell the organizer which weekly times work for you."
             : "Register your interest. Access depends on funding and available capacity."
           : "Want in? Confirm your email to claim a seat.")}
@@ -95,13 +101,15 @@ function SignupLink({ token }: { token?: string | null }) {
                 <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required aria-describedby="signup-email-help" />
                 <p className="small" id="signup-email-help">{recruiting || testCheckout ? "Your organizer can see this address." : "We’ll send a confirmation link to this address."}</p>
               </div>
+              {plan && <SelectTier plan={plan} />}
               <div className="pilot-actions">
-                <button disabled={saving}>{saving ? "Submitting…" : testCheckout ? "Continue to test checkout" : recruiting ? "Register interest" : "Join pilot"}</button>
+                <button disabled={saving}>{saving ? "Submitting…" : testCheckout ? "Continue to test checkout" : plan ? "Register for this tier" : recruiting ? "Register interest" : "Join pilot"}</button>
                 {error && <p className="error" role="alert">{error}</p>}
               </div>
             </form>
           ) : <p className="panel">This cohort is closed to new signups.</p>}
           {signup.invite.peakPlan && <PublicPeakHours plan={signup.invite.peakPlan} />}
+          {plan && <PlanSummary plan={plan} />}
         </div>
       )}
     </>
@@ -177,6 +185,7 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
           </div>
           <p className="small">Last checked <DateTime value={checkedAt} /></p>
         </MemberView>
+        <FriendCommitmentPlan member={member} onUpdate={(member) => setSnapshot({ member, checkedAt: new Date().toISOString() })} />
         {member.peakPlan && <FriendPeakHours cohortId={cohortId} plan={member.peakPlan}
           onUpdate={(member) => setSnapshot({ member, checkedAt: new Date().toISOString() })} />}
       </div>

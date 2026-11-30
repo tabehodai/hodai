@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import type { Cohort, Offering, Organizer, TestCheckoutQuote, TestCheckoutQuotes } from "../../lib/cohort-pilot";
+import { OrganizerCommitments } from "./commitment-plan";
 import { OrganizerPeakHours } from "./peak-hours";
 import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem, testPriceLabel } from "./pilot-client";
 
@@ -222,12 +223,14 @@ function CohortDetails({ cohort, onUpdate }: { cohort: Cohort; onUpdate: (cohort
           <CopyValue label="Signup link" value={cohort.inviteUrl} />
         </section>
       )}
-      {recruiting && cohort.interestLimit && (
+      {recruiting && (
         <OrganizerPeakHours cohort={cohort} canPublish={canJoin(cohort)} onUpdate={onUpdate} />
       )}
+      {recruiting && <OrganizerCommitments cohort={cohort} onUpdate={onUpdate} />}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
           <h2 id="pilot-members-heading">{recruiting ? "Interested friends" : testCheckout ? "Test seat signups" : "Who’s coming?"}</h2>
+          {cohort.members.length < cohort.joinedCount && <p className="small">Showing the first {cohort.members.length} of {cohort.joinedCount} signups. See the tier summary for current availability.</p>}
           <table className="pilot-members">
             <thead><tr><th scope="col">Email address</th><th scope="col">{testCheckout ? "Test payment" : "Confirmation"}</th></tr></thead>
             <tbody>

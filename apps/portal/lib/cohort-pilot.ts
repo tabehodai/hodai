@@ -1,3 +1,4 @@
+import type { CommitmentPlan } from "./cohort-commitment";
 import type { FriendPeakPlan, OrganizerPeakPlan, PeakPlan } from "./cohort-peak";
 
 export type CohortState = "open" | "queued" | "starting" | "active" | "ending" | "ended" | "failed";
@@ -39,6 +40,7 @@ type CohortFacts = {
   memberCount: number;
   concurrency: number;
   interestLimit?: number;
+  commitmentPlan?: CommitmentPlan;
   state: CohortState;
   fundingApproved?: boolean;
   testCheckout?: TestCheckoutPrice & { paidCount: number };
@@ -61,6 +63,7 @@ export type Cohort = Invite & {
 
 export type Member = CohortFacts & {
   peakPlan?: FriendPeakPlan;
+  selectedCommitmentTierId?: number | null;
   cohortId: string;
   confirmedAt: string | null;
   claimedAt: string | null;

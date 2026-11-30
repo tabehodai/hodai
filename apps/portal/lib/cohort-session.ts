@@ -169,3 +169,21 @@ export function signupPreferences(request: NextRequest, cohortId: string, seed: 
       !timingSafeEqual(Buffer.from(signature, "base64url"), preferencesSignature(cohortId, seed, choices))) return [];
   return Array.from(choices, Number);
 }
+
+function commitmentSignature(cohortId: string, seed: string, planId: string, tierId: string) {
+  return sessionSignature(`signup-tier.${cohortId}.${seed}.${planId}.${tierId}`);
+}
+
+export function setSignupTier(response: NextResponse, cohortId: string, seed: string, planId: string, tierId: number) {
+  const signature = commitmentSignature(cohortId, seed, planId, String(tierId)).toString("base64url");
+  response.cookies.set({ ...cookieSettings("signup-tier-" + cohortId), value: `${signature}.${tierId}`, maxAge: RECEIPT_AGE });
+}
+
+export function signupTier(request: NextRequest, cohortId: string, seed: string, planId: string) {
+  const cookie = request.cookies.get(cookieSettings("signup-tier-" + cohortId).name)?.value ?? "";
+  if (cookie.length !== 45) return null;
+  const [signature, tierId, extra] = cookie.split(".");
+  if (extra !== undefined || !TOKEN.test(signature) || !/^[1-8]$/.test(tierId) ||
+      !timingSafeEqual(Buffer.from(signature, "base64url"), commitmentSignature(cohortId, seed, planId, tierId))) return null;
+  return Number(tierId);
+}

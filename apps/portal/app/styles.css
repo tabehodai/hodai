@@ -221,7 +221,7 @@ th { color: var(--muted); font-weight: 550; }
 .pilot-field .small { margin-top: .35rem; }
 .pilot-field .pilot-code-field { font: 1rem/1.45 var(--mono); color: var(--ink); }
 .pilot-fields-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.peak-fields, .peak-choices {
+.peak-fields, .peak-choices, .commitment-fields {
   display: grid;
   gap: .5rem .75rem;
   min-width: 0;
@@ -233,7 +233,11 @@ th { color: var(--muted); font-weight: 550; }
 .peak-fields { grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); }
 .peak-choices input { width: auto; min-height: auto; margin: 0 .25rem 0 0; padding: 0; }
 .peak-windows { display: grid; gap: .75rem; margin: .75rem 0; padding-left: 1.2rem; }
-.peak-fields legend, .peak-choices legend { padding: 0 .25rem; }
+.peak-fields legend, .peak-choices legend, .commitment-fields legend { padding: 0 .25rem; }
+.commitment-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); }
+.commitment-windows { grid-column: 1 / -1; }
+.commitment-tiers { display: grid; gap: 1rem; list-style: none; margin: 1rem 0 0; padding: 0; }
+.commitment-tiers > li { border-top: 1px solid var(--line); padding-top: .75rem; }
 .pilot-actions, .copy-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem .75rem; }
 .pilot-actions .error { flex-basis: 100%; }
 .pilot-card .pilot-actions { margin-top: 1rem; }

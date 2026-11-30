@@ -52,6 +52,7 @@ function setup() {
              tabehodai_cohort.stripe_test_prices,
              tabehodai_cohort.stripe_test_runpod_quotes,
              tabehodai_cohort.cohort_peak_plans, tabehodai_cohort.cohort_peak_windows, tabehodai_cohort.cohort_peak_votes,
+             tabehodai_cohort.cohort_commitment_plans, tabehodai_cohort.cohort_commitment_tiers, tabehodai_cohort.cohort_commitment_enrollments,
              tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
@@ -240,6 +241,90 @@ test("the weekly occurrence uses dated time-zone rules and skips spring gaps", a
     ["2027-11-07T06:30:00.000Z", "2027-11-07T07:30:00.000Z"]);
   assert.deepEqual(await occurrences(6, 1380, 60, "2027-11-05T00:00Z"),
     ["2027-11-07T03:00:00.000Z", "2027-11-07T06:00:00.000Z"]);
+});
+
+test("authored tiers enroll more than 50 friends and serialize each last spot", async () => {
+  await setup();
+  const id = randomUUID();
+  const invite = hash(randomUUID());
+  const early = address("early@example.test");
+  await web("create_recruiting_cohort", owner, id, model, 3600, 4, 4, invite);
+  await web("join_cohort", invite, early.email, early.receipt);
+
+  const plan = JSON.stringify([
+    { name: "Morning", spots: 37, offPeakConcurrentRequests: 0, peakConcurrentRequests: 10, peakWindowIds: [1, 2] },
+    { name: "Anytime except peak", spots: 24, offPeakConcurrentRequests: 5, peakConcurrentRequests: 0, peakWindowIds: [1] },
+    { name: "All week", spots: 1, offPeakConcurrentRequests: 3, peakConcurrentRequests: 3, peakWindowIds: [] },
+  ]);
+  await rejects(web("publish_commitment_plan", owner, id, plan), "TH400");
+  await web("publish_peak_windows", owner, id, "America/New_York", "{1,2}", "{1320,60}", "{120,180}");
+  await rejects(web("publish_commitment_plan", owner, id, plan), "TH400");
+  await web("choose_peak_windows", owner, id, "{1,2}");
+  await rejects(web("publish_commitment_plan", "other-owner", id, plan), "TH404");
+  const published = await web("publish_commitment_plan", owner, id, plan);
+  const planId = published.commitmentPlan.planId;
+  assert.ok(!("interestLimit" in published));
+  assert.equal(published.memberCount, 4);
+  assert.equal(published.concurrency, 4);
+  assert.equal(published.commitmentPlan.status, "proposed");
+  assert.equal((await web("publish_commitment_plan", owner, id, plan)).commitmentPlan.planId, planId);
+  await rejects(web("publish_commitment_plan", owner, id, plan.replace("Morning", "Changed")), "TH409");
+  await rejects(query("web", "SELECT * FROM tabehodai_cohort.cohort_commitment_enrollments"), "42501");
+  await rejects(worker("choose_commitment_tier", id, early.receipt, planId, 1, null), "42501");
+  await rejects(web("join_cohort", invite, "no-tier@example.test", hash("no-tier")), "TH428");
+  await rejects(web("choose_commitment_tier", id, hash("other-receipt"), planId, 1, null), "TH404");
+  assert.equal((await web("choose_commitment_tier", id, early.receipt, planId, 1, null)).selectedCommitmentTierId, 1);
+  await rejects(web("choose_commitment_tier", id, early.receipt, randomUUID(), 1, null), "TH428");
+  await rejects(web("choose_commitment_tier", id, early.receipt, planId, 2, null), "TH409");
+
+  await query("web", `SELECT tabehodai_cohort.join_cohort('${invite}', 'authored-' || n || '@example.test',
+    encode(sha256(convert_to('authored-' || n, 'UTF8')), 'hex'), '${planId}'::uuid,
+    CASE WHEN n < 36 THEN 1 ELSE 2 END) FROM generate_series(0, 58) n`);
+  const first = address("race-one@example.test");
+  const second = address("race-two@example.test");
+  const contenders = await Promise.allSettled([first, second].map((p) => web("join_cohort", invite, p.email, p.receipt, planId, 3)));
+  assert.equal(contenders.filter((result) => result.status === "fulfilled").length, 1);
+  assert.match(contenders.find((result) => result.status === "rejected").reason.stderr, /TH411/);
+  const winner = contenders[0].status === "fulfilled" ? first : second;
+  assert.equal((await web("join_cohort", invite, winner.email, winner.receipt, planId, 3)).selectedCommitmentTierId, 3);
+  await rejects(web("join_cohort", invite, winner.email, hash("masked-full"), planId, 3), "TH411");
+  await rejects(web("join_cohort", invite, "fresh-full@example.test", hash("fresh-full"), planId, 3), "TH411");
+  const masked = await web("join_cohort", invite, winner.email, hash("masked-open"), planId, 2);
+  assert.equal(masked.selectedCommitmentTierId, 2);
+  assert.equal(await web("member_status", hash("masked-open")), null);
+
+  const receipt = await web("member_status", winner.receipt);
+  const forOrganizer = await web("cohort_status", owner, id);
+  const forInvite = await web("invite_status", invite);
+  assert.equal(receipt.selectedCommitmentTierId, 3);
+  assert.ok(!("selectedCommitmentTierId" in forInvite));
+  assert.ok(!("selectedCommitmentTierId" in forOrganizer));
+  assert.equal(forOrganizer.joinedCount, 61);
+  // Roster previews do not turn into unbounded payloads when a plan is large.
+  assert.equal(forOrganizer.members.length, 20);
+  assert.deepEqual(forOrganizer.commitmentPlan.tiers.map((tier) => tier.remainingSpots), [0, 1, 0]);
+  assert.ok(forInvite.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier)));
+  assert.ok(receipt.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier)));
+  assert.equal(await take(), null);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
+
+  const timing = async (tier, instant) => JSON.parse(await query(null, `
+    SELECT tabehodai_cohort.commitment_tier_timing(t, 'America/New_York', '${instant}')
+    FROM tabehodai_cohort.cohort_commitment_tiers t WHERE cohort_id = '${id}' AND tier_id = ${tier}`));
+  const instant = "2026-12-01T06:00:00Z";
+  assert.equal((await timing(1, instant)).plannedConcurrentRequestsNow, 10);
+  const downtime = await timing(2, instant);
+  assert.equal(downtime.plannedConcurrentRequestsNow, 0);
+  assert.equal(new Date(downtime.nextOpeningAt).toISOString(), "2026-12-01T07:00:00.000Z");
+  const offPeak = await timing(1, "2026-12-01T08:00:00Z");
+  assert.equal(offPeak.plannedConcurrentRequestsNow, 0);
+  assert.equal(new Date(offPeak.nextOpeningAt).toISOString(), "2026-12-08T03:00:00.000Z");
+
+  const funded = await create();
+  await rejects(web("publish_commitment_plan", owner, funded.id, plan), "TH404");
+  const quote = (await quoteRunpod())[4];
+  const stripe = await web("create_stripe_test_cohort", owner, randomUUID(), model, 3600, 4, 4, hash("stripe-commitment"), quote.id);
+  await rejects(web("publish_commitment_plan", owner, stripe.id, plan), "TH404");
 });
 
 test("rolling back to an earlier cohort writer preserves configured pilot funding", async () => {
