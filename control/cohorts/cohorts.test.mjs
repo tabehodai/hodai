@@ -334,6 +334,38 @@ test("authored tiers enroll more than 50 friends and serialize each last spot", 
   assert.equal(offPeak.plannedConcurrentRequestsNow, 0);
   assert.equal(new Date(offPeak.nextOpeningAt).toISOString(), "2026-12-08T03:00:00.000Z");
 
+  const exportCandidate = (as = "owner", requestedOwner = owner, requestedPlan = planId) =>
+    rpc(as, "settled_commitment_candidate", requestedOwner, id, requestedPlan);
+  assert.equal(await exportCandidate(), null);
+  await rejects(exportCandidate("web"), "42501");
+  await rejects(exportCandidate("worker"), "42501");
+  await query(null, `UPDATE tabehodai_cohort.cohorts SET join_expires_at = now() - interval '1 second'
+    WHERE id = '${id}'`);
+  assert.equal(await exportCandidate("owner", "other-owner"), null);
+  assert.equal(await exportCandidate("owner", owner, randomUUID()), null);
+  const candidate = await exportCandidate();
+  assert.equal(await query(null, `BEGIN ISOLATION LEVEL REPEATABLE READ;
+    SET ROLE tabehodai_cohort_owner;
+    ${call("settled_commitment_candidate", owner, id, planId)};
+    ROLLBACK`), "");
+  const expectedPolicy = { ...published.commitmentPlan };
+  delete expectedPolicy.status;
+  expectedPolicy.tiers = expectedPolicy.tiers.map(
+    ({ plannedConcurrentRequestsNow, nextOpeningAt, remainingSpots, requestsReceived, ...terms }) => terms,
+  );
+  assert.deepEqual(candidate.plan, expectedPolicy);
+  assert.deepEqual(Object.keys(candidate).sort(), ["enrollments", "owner", "plan", "requestId"]);
+  assert.equal(candidate.owner, owner);
+  assert.equal(candidate.requestId, id);
+  assert.equal(candidate.enrollments.length, 61);
+  for (const enrollment of candidate.enrollments) {
+    assert.deepEqual(Object.keys(enrollment).sort(), ["memberId", "tierId"]);
+    assert.match(enrollment.memberId, /^[a-f0-9-]{36}$/);
+  }
+  assert.equal(candidate.enrollments.filter(({ tierId }) => tierId === 3).length, 1);
+  assert.deepEqual(await exportCandidate(), candidate);
+  assert.equal(await take(), null);
+
   const funded = await create();
   await rejects(web("publish_commitment_plan", owner, funded.id, plan), "TH404");
   const quote = (await quoteRunpod())[4];
