@@ -59,21 +59,13 @@ body {
 .hero {
     display: grid;
     grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
-    grid-template-areas:
-        "copy bowl"
-        "availability bowl";
     align-items: center;
-    gap: 0.9rem clamp(1.5rem, 4.5vw, 4.5rem);
+    gap: clamp(1.5rem, 4.5vw, 4.5rem);
     padding: clamp(1.5rem, 4.5vw, 4rem);
     border: 1px solid var(--border);
     border-radius: 1.25rem;
     background: var(--scanlines), radial-gradient(ellipse at 82% 45%, #14291a, var(--panel) 70%);
     box-shadow: inset 0 0 3.5rem #030b05a1;
-}
-
-.hero-copy {
-    grid-area: copy;
-    align-self: end;
 }
 
 .premise {
@@ -106,10 +98,8 @@ h1 {
 }
 
 .availability {
-    grid-area: availability;
-    align-self: start;
     max-inline-size: 54ch;
-    margin: 0;
+    margin: 0.9rem 0 0;
     color: var(--muted);
     font-size: 0.875rem;
 }
@@ -139,7 +129,6 @@ h1 {
 }
 
 .hero-bowl {
-    grid-area: bowl;
     display: block;
     justify-self: center;
     inline-size: min(100%, 29rem);
@@ -265,8 +254,6 @@ td {
 @media (max-width: 52rem) {
     .hero {
         grid-template-columns: minmax(0, 1fr);
-        grid-template-areas: "copy" "bowl" "availability";
-        row-gap: 1.5rem;
     }
 
     .hero-bowl {
