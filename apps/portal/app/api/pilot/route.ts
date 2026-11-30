@@ -142,9 +142,9 @@ async function organizerPeakRequest(owner: string, body: Record<string, unknown>
 
   let updated: PrivateCohort;
   if (body.action === "publish-peak-windows") {
-    if (typeof timeZone !== "string" || timeZone.length > 64
-      || !Array.isArray(windows) || windows.length < 2 || windows.length > 4 || !windows.every(peakWindowDraft)) {
-      return fail("Enter a time zone and two to four weekly windows.", 400);
+    if (typeof timeZone !== "string" || timeZone.length > 64) return fail("Enter a time zone such as America/New_York.", 400);
+    if (!Array.isArray(windows) || windows.length < 2 || windows.length > 4 || !windows.every(peakWindowDraft)) {
+      return fail("Enter two to four weekly windows.", 400);
     }
     updated = await cohortQuery<PrivateCohort>(
       "publish_peak_windows($1::text, $2::uuid, $3::text, $4::int[], $5::int[], $6::int[])",
@@ -344,6 +344,7 @@ export async function POST(request: NextRequest) {
     switch (dbCode(error)) {
       case "TH400": return fail("Check the form fields and try again.", 400);
       case "TH404": return fail("This pilot link is unavailable.", 404);
+      case "TH406": return fail("Enter a supported time zone such as America/New_York.", 400);
       case "TH409": return fail("This cohort cannot accept that request. Refresh the status and try again.", 409);
       case "TH410": return fail("This pilot link has expired or the cohort is closed.", 410);
       case "TH412": return fail("The test price changed or expired. Refresh status to review the current price.", 412);

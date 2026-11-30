@@ -117,7 +117,7 @@ function PublishPeakWindows({ cohort, onUpdate }: { cohort: Cohort; onUpdate: (c
         <input id={zoneId} name="timeZone" list={zoneId + "-zones"} defaultValue={localZone} maxLength={64} required />
         <datalist id={zoneId + "-zones"}>
           <option value="UTC" />
-          {Intl.supportedValuesOf("timeZone").map((zone) => <option key={zone} value={zone} />)}
+          {Intl.supportedValuesOf?.("timeZone").map((zone) => <option key={zone} value={zone} />)}
         </datalist>
       </div>
       <p className="small">Propose two to four weekly times before friends vote. An earlier end time means the next day.</p>

@@ -675,9 +675,11 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Planning cohort unavailable';
   END IF;
 
-  IF $3 IS NULL OR ($3 <> 'UTC' AND $3 !~ '^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)+$')
-     OR length($3) > 64 OR NOT EXISTS (SELECT FROM pg_timezone_names WHERE name = $3)
-     OR window_count IS NULL OR window_count NOT BETWEEN 2 AND 4
+  IF $3 IS NULL OR $3 COLLATE "C" !~ '^[A-Z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$'
+     OR length($3) > 64 OR NOT EXISTS (SELECT FROM pg_timezone_names WHERE name = $3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH406', MESSAGE = 'Invalid peak time zone';
+  END IF;
+  IF window_count IS NULL OR window_count NOT BETWEEN 2 AND 4
      OR cardinality($5) IS DISTINCT FROM window_count OR cardinality($6) IS DISTINCT FROM window_count
      OR EXISTS (SELECT FROM unnest($4, $5, $6) AS w(day, start_minute, end_minute)
                 WHERE day IS NULL OR day NOT BETWEEN 1 AND 7

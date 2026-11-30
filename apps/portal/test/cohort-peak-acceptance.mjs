@@ -27,6 +27,7 @@ test("friends see weekly peak windows in their own zones and can edit only their
   t.after(() => browser.close());
 
   const organizer = await browser.newPage();
+  await organizer.addInitScript(() => { Intl.supportedValuesOf = undefined; });
   await organizer.goto(origin + "/login");
   await organizer.getByRole("button", { name: "Create account", exact: true }).click();
   await organizer.getByLabel("Organizer ID").fill("peak-fixture");
@@ -34,12 +35,16 @@ test("friends see weekly peak windows in their own zones and can edit only their
   await clickAction(organizer, "Create account", "create-account", 201);
   await organizer.getByLabel("Seats", { exact: true }).fill("4");
   await clickAction(organizer, "Create cohort", "create", 201);
-  await organizer.getByLabel("Time zone", { exact: true }).fill("America/New_York");
   for (const [index, start, end] of [[1, "09:30", "11:00"], [2, "21:00", "22:30"]]) {
     const group = organizer.getByRole("group", { name: `Window ${index}` });
     await group.getByLabel("Starts").fill(start);
     await group.getByLabel("Ends").fill(end);
   }
+  const zone = organizer.getByLabel("Time zone", { exact: true });
+  await zone.fill("Unknown/Zone");
+  const rejectedZone = await clickAction(organizer, "Publish proposed times", "publish-peak-windows", 400);
+  assert.match(rejectedZone.error, /supported time zone/);
+  await zone.fill("America/New_York");
   const published = await clickAction(organizer, "Publish proposed times", "publish-peak-windows");
   assert.equal(published.interestLimit, 50);
   assert.equal(published.memberCount, 4);
