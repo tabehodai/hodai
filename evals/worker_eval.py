@@ -2,6 +2,7 @@
 """Run pinned implementation briefs against one private Chat Completions endpoint."""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import difflib
 import http.client
@@ -329,6 +330,26 @@ def limits_from_log(line):
     return None
 
 
+def unittest_summary(log):
+    tail = deque(log, maxlen=4)
+    if len(tail) != 4:
+        return None, None
+    separator, count_line, blank, result = tail
+    count = re.fullmatch(r"Ran (\d+) tests? in \d+\.\d+s\n", count_line)
+    if separator != "-" * 70 + "\n" or not count or blank != "\n":
+        return None, None
+    if result == "OK\n":
+        return int(count[1]), "OK"
+    if re.fullmatch(r"FAILED \((?:failures=\d+(?:, errors=\d+)?|errors=\d+)\)\n", result):
+        return int(count[1]), "FAILED"
+    return None, None
+
+
+def check_passed(check, expected_test_count):
+    return (check["exit_code"] == 0 and check["tests_run"] == expected_test_count
+            and check["test_summary"] == "OK")
+
+
 def grade(case, tree, result_dir, label):
     command = ["/usr/bin/bwrap", *sandbox()[1:]] + [
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -343,11 +364,7 @@ def grade(case, tree, result_dir, label):
                      env=manager_env())
     with stderr.open(errors="replace") as log:
         result["cgroup_limits"] = limits_from_log(log.readline())
-        result["tests_run"] = None
-        for line in log:
-            count = re.fullmatch(r"Ran (\d+) tests? in [0-9.]+s\n", line)
-            if count:
-                result["tests_run"] = int(count[1])
+        result["tests_run"], result["test_summary"] = unittest_summary(log)
     if result["cgroup_limits"] is None:
         raise EvalError("could not verify the grader cgroup limits")
     return result
@@ -384,8 +401,9 @@ def run_case(args, case, result_dir, key):
                 result["reference_check"] = grade(case, grader, result_dir, "reference")
                 result["status"] = (
                     "controls_pass" if result["base_check"]["exit_code"] == 1
-                    and result["reference_check"]["exit_code"] == 0
-                    and result["base_check"]["tests_run"] == result["reference_check"]["tests_run"] == case["test_count"]
+                    and result["base_check"]["test_summary"] == "FAILED"
+                    and result["base_check"]["tests_run"] == case["test_count"]
+                    and check_passed(result["reference_check"], case["test_count"])
                     else "controls_fail"
                 )
             else:
@@ -403,7 +421,7 @@ def run_case(args, case, result_dir, key):
                     (grader / source).write_bytes(edited)
                     result["candidate_check"] = grade(case, grader, result_dir, "candidate")
                     check = result["candidate_check"]
-                    result["status"] = "pass" if check["exit_code"] == 0 and check["tests_run"] == case["test_count"] else "check_failed"
+                    result["status"] = "pass" if check_passed(check, case["test_count"]) else "check_failed"
     except (EvalError, OSError, ValueError, subprocess.TimeoutExpired, tarfile.TarError) as error:
         result["status"] = "runner_error"
         result["error"] = str(error) if isinstance(error, EvalError) else type(error).__name__

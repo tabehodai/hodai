@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -100,6 +101,32 @@ class GraderLimitsTest(unittest.TestCase):
             execute.assert_not_called()
 
 
+class UnittestSummaryTest(unittest.TestCase):
+    def test_only_a_successful_exit_and_complete_pinned_summary_pass(self):
+        separator = "-" * 70 + "\n"
+        reported_count = "Ran 24 tests in 1.000s\n"
+        summary = separator + reported_count + "\n"
+        cases = [
+            ("success", summary + "OK\n", 0, (24, "OK"), True),
+            ("exit failure", summary + "OK\n", 1, (24, "OK"), False),
+            ("wrong count", summary.replace("24", "23") + "OK\n", 0, (23, "OK"), False),
+            ("skipped", summary + "OK (skipped=1)\n", 0, (None, None), False),
+            ("expected failure", summary + "OK (expected failures=1)\n", 0, (None, None), False),
+            ("test failure", summary + "FAILED (failures=1)\n", 1, (24, "FAILED"), False),
+            ("test error", summary + "FAILED (errors=1)\n", 0, (24, "FAILED"), False),
+            ("count only", reported_count, 0, (None, None), False),
+            ("missing separator", reported_count + "\nOK\n", 0, (None, None), False),
+            ("incomplete", summary + "OK", 0, (None, None), False),
+            ("trailing error", summary + "OK\ngrader error\n", 0, (None, None), False),
+        ]
+        for name, log, exit_code, expected, passed in cases:
+            with self.subTest(name=name):
+                parsed = worker_eval.unittest_summary(StringIO("test output\n" + log))
+                self.assertEqual(parsed, expected)
+                check = {"exit_code": exit_code, "tests_run": parsed[0], "test_summary": parsed[1]}
+                self.assertEqual(worker_eval.check_passed(check, 24), passed)
+
+
 class EvalTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -128,6 +155,7 @@ class EvalTest(unittest.TestCase):
             if expected == "pass":
                 check = receipt["candidate_check"]
                 self.assertEqual(check["tests_run"], CASE["test_count"])
+                self.assertEqual(check["test_summary"], "OK")
                 self.assertEqual(check["cgroup_limits"], {
                     "memory_bytes": worker_eval.CHECK_MEMORY_BYTES, "swap_bytes": 0,
                     "tasks": worker_eval.CHECK_TASKS, "cpu_quota_us": 100000, "cpu_period_us": 100000,
