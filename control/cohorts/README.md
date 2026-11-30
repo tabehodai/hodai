@@ -32,6 +32,7 @@ Call the functions with bound parameters from the server. The portal authenticat
 | `join_cohort(text, text, text)` | Takes invite hash, email and receipt hash. Returns receipt status and enqueues verification for a new address in a funded cohort. |
 | `publish_commitment_plan(text, uuid, jsonb)` | Publishes fixed recruiting tiers for an organizer's open cohort from an array of tier drafts. Identical retries return the same plan. |
 | `join_cohort(text, text, text, uuid, integer)` | Adds a signup and chosen tier against the exact published plan ID. Enrollment and the remaining-place check use the cohort lock. |
+| `commitment_signup_preview(uuid, text)` | Returns the proposed terms for a signed earlier signup holder who has yet to request a tier. |
 | `choose_commitment_tier(uuid, text, uuid, integer, text)` | Lets an earlier signup choose a tier. Pass cohort ID, receipt hash, plan ID, tier ID and a masked duplicate's invite hash only after verifying the signed signup marker. |
 | `member_status(text)` | Receipt status by receipt hash. |
 | `confirm_contact(text)` | Admits the member by verification hash. Replaying a valid proof returns the same receipt status. An unknown or expired proof returns null. |
@@ -43,7 +44,7 @@ For closed recruiting cohorts, a receipt lookup at Read Committed waits for
 admitted signups to settle and marks the result with `joinedCountSettled`.
 The portal uses this marker to decide when it can show the final interest total.
 
-A missing or inaccessible status returns null. Mutation errors use `TH400` for invalid input, `TH404` for unknown invite, `TH409` for a conflict or signup limit, `TH410` for closed signup, `TH411` for a full tier, `TH422` for an unsupported offer and `TH428` for missing or mismatched tier terms.
+A missing or inaccessible status returns null. Mutation errors use `TH400` for invalid input, `TH404` for unknown invite, `TH409` for a conflict or signup limit, `TH410` for closed signup, `TH422` for an unsupported offer and `TH428` for missing or mismatched tier terms.
 
 Funded pilot organizers arrange funding outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.
 
@@ -58,10 +59,13 @@ their common IANA `timeZone`, ISO `weekday`, `startMinute` and `endMinute`.
 The two caps are totals. The peak cap applies to the union of the tier's
 selected windows. Zero means the period is closed to new requests.
 
-An accepted signup binds to the plan and exactly one tier. The organizer
-gets per-tier `remainingSpots` and a bounded preview of addresses for authored
-plans. An exact receipt also gets its own `selectedCommitmentTierId`. Tier
-responses include planning information derived as of the request,
+Each receipt records a request for exactly one tier. An organizer sees
+`remainingSpots` and `requestsReceived` for distinct signup addresses, with
+allocation or waitlist status in the roster preview. The cohort lock keeps
+allocations within tier inventory. An exact receipt shows its own
+`selectedCommitmentTierId` and receives the same acknowledgment whether
+the request was allocated, waitlisted, or submitted with a repeated address.
+Tier responses include planning information derived as of the request,
 `plannedConcurrentRequestsNow` and `nextOpeningAt`. Any later approved
 activation must bind the stored `planId` and tier to verified capacity and
 use the same persistent caps and windows. The current worker provisions the

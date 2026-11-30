@@ -232,13 +232,17 @@ function CohortDetails({ cohort, onUpdate }: { cohort: Cohort; onUpdate: (cohort
           <h2 id="pilot-members-heading">{recruiting ? "Interested friends" : testCheckout ? "Test seat signups" : "Who’s coming?"}</h2>
           {cohort.members.length < cohort.joinedCount && <p className="small">Showing the first {cohort.members.length} of {cohort.joinedCount} signups. See the tier summary for current availability.</p>}
           <table className="pilot-members">
-            <thead><tr><th scope="col">Email address</th><th scope="col">{testCheckout ? "Test payment" : "Confirmation"}</th></tr></thead>
+            <thead><tr><th scope="col">Email address</th><th scope="col">{testCheckout ? "Test payment" : cohort.commitmentPlan ? "Tier request" : "Confirmation"}</th></tr></thead>
             <tbody>
               {cohort.members.map((member) => (
                 <tr key={member.id}>
                   <td>{member.email}</td>
                   <td>{testCheckout
                     ? member.testPaymentState === "paid" ? "Recorded" : member.testPaymentState === "pending" ? "Pending" : "Awaiting checkout"
+                    : cohort.commitmentPlan
+                    ? member.commitmentAllocation
+                      ? `${cohort.commitmentPlan.tiers.find((tier) => tier.id === member.requestedCommitmentTierId)?.name} · ${member.commitmentAllocation === "allocated" ? "Planning spot allocated" : "Waitlisted"}`
+                      : "Awaiting tier request"
                     : member.confirmedAt ? <DateTime value={member.confirmedAt} /> : recruiting ? "Unverified" : "Pending"}</td>
                 </tr>
               ))}

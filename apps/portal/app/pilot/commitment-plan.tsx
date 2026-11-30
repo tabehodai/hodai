@@ -27,6 +27,8 @@ function TierTerms({ tier, plan }: { tier: CommitmentTier; plan: CommitmentPlan 
       <dl className="pilot-facts">
         <div><dt>Planning spots</dt><dd>{tier.spots}</dd></div>
         {tier.remainingSpots !== undefined && <div><dt>Spots remaining</dt><dd>{tier.remainingSpots}</dd></div>}
+        {tier.requestsReceived !== undefined && tier.remainingSpots !== undefined &&
+          <div><dt>Waitlisted requests</dt><dd>{tier.requestsReceived - (tier.spots - tier.remainingSpots)}</dd></div>}
         <div><dt>{varies ? "Simultaneous requests outside peak" : "Simultaneous requests"}</dt><dd>{limit(tier.offPeakConcurrentRequests)}</dd></div>
         {varies && <div><dt>Simultaneous requests during peak</dt><dd>{limit(tier.peakConcurrentRequests)}</dd></div>}
         {varies && <div><dt>Current cap under this plan</dt><dd>{limit(tier.plannedConcurrentRequestsNow)}</dd></div>}
@@ -96,15 +98,16 @@ export function FriendCommitmentPlan({ member, onUpdate }: { member: Member; onU
         <PlanSummary plan={plan} />
         {canJoin(member) && <form className="panel pilot-form" onSubmit={enroll} aria-busy={saving}>
           <SelectTier plan={plan} />
-          <button disabled={saving}>{saving ? "Saving…" : "Register for this tier"}</button>
+          <button disabled={saving}>{saving ? "Saving…" : "Request this tier"}</button>
           {error && <p className="error" role="alert">{error}</p>}
         </form>}
       </>
     );
   }
   return (
-    <section className="panel" aria-label="Your proposed tier">
-      <h2>Your proposed tier</h2>
+    <section className="panel" aria-label="Your tier request">
+      <h2>Your tier request</h2>
+      <p>Request received. Your organizer can confirm whether you have a planning spot.</p>
       <h3>{selected.name}</h3>
       <TierTerms tier={selected} plan={plan} />
       <ProposedTerms />

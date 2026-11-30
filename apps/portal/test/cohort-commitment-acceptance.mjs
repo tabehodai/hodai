@@ -89,18 +89,18 @@ test("organizers publish their own caps and friends enroll without sharing their
 
   await clickAction(early, "Refresh status", "member");
   await early.getByLabel("Choose a tier").selectOption("1");
-  const enrolled = await clickAction(early, "Register for this tier", "choose-commitment-tier");
+  const enrolled = await clickAction(early, "Request this tier", "choose-commitment-tier");
   assert.equal(enrolled.selectedCommitmentTierId, 1);
   assert.equal(enrolled.commitmentPlan.planId, planId);
   assert.deepEqual(enrolled.peakPlan.preferredWindowIds, [1]);
   await clickAction(earlyDuplicate, "Refresh status", "member");
   await earlyDuplicate.getByLabel("Choose a tier").selectOption("2");
-  const maskedEnrollment = await clickAction(earlyDuplicate, "Register for this tier", "choose-commitment-tier");
+  const maskedEnrollment = await clickAction(earlyDuplicate, "Request this tier", "choose-commitment-tier");
   assert.equal(maskedEnrollment.selectedCommitmentTierId, 2);
   assert.deepEqual(maskedEnrollment.peakPlan.preferredWindowIds, [2]);
   assert.deepEqual(Object.keys(maskedEnrollment.peakPlan).sort(), Object.keys(enrolled.peakPlan).sort());
   await earlyDuplicate.getByRole("heading", { name: "Always open" }).waitFor();
-  const own = early.getByRole("region", { name: "Your proposed tier" });
+  const own = early.getByRole("region", { name: "Your tier request" });
   await own.getByRole("heading", { name: "Morning ensemble" }).waitFor();
   assert.ok((await own.innerText()).includes("Closed to new requests"));
   assert.equal(await own.getByText("Always open", { exact: true }).count(), 0);
@@ -116,20 +116,53 @@ test("organizers publish their own caps and friends enroll without sharing their
   await fresh.getByLabel("Choose a tier").waitFor();
   assert.equal(await fresh.getByLabel("Email address").inputValue(), "fresh@example.test");
   assert.equal(await duplicate.getByText("Spots remaining", { exact: true }).count(), 0);
-  for (const page of [duplicate, fresh]) await page.getByLabel("Choose a tier").selectOption("1");
-  const duplicateFull = await clickAction(duplicate, "Register for this tier", "join", 409);
-  assert.match(duplicateFull.error, /All spots/);
-  assert.deepEqual(await clickAction(fresh, "Register for this tier", "join", 409), duplicateFull);
-  for (const page of [duplicate, fresh]) {
-    await page.getByLabel("Choose a tier").selectOption("2");
-    await clickAction(page, "Register for this tier", "join");
-    await page.getByRole("heading", { name: "Always open" }).waitFor();
-    await page.reload();
-    await page.getByRole("region", { name: "Your proposed tier" }).getByRole("heading", { name: "Always open" }).waitFor();
+
+  async function requestTier(page, email, tierId) {
+    const token = new URLSearchParams(new URL(invite).hash.slice(1)).get("invite");
+    const response = await page.request.post(origin + "/api/pilot", {
+      headers: { Origin: origin }, data: { action: "join", token, email, planId, tierId },
+    });
+    assert.equal(response.status(), 200);
+    const receipt = await response.json();
+    await page.goto(origin + new URL(early.url()).pathname);
+    await page.getByRole("region", { name: "Your tier request" }).getByText(/Request received/).waitFor();
+    return receipt;
   }
+
+  const openTier = await openFriend("open-tier@example.test");
+  await openTier.getByLabel("Choose a tier").selectOption("2");
+  await clickAction(openTier, "Request this tier", "join");
+  const allocated = await clickAction(openTier, "Refresh status", "member");
+  const duplicateReceipt = await requestTier(duplicate, "FIRST@EXAMPLE.TEST", 1);
+  const waitlisted = await requestTier(fresh, "fresh@example.test", 1);
+  assert.deepEqual(waitlisted, duplicateReceipt);
+  assert.deepEqual(enrolled, {
+    ...waitlisted, peakPlan: { ...waitlisted.peakPlan, preferredWindowIds: [1] },
+  });
+  assert.equal(allocated.selectedCommitmentTierId, 2);
+  for (const receipt of [allocated, duplicateReceipt, waitlisted]) {
+    assert.ok(!("commitmentAllocation" in receipt));
+    assert.ok(receipt.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier) && !("requestsReceived" in tier)));
+  }
+
   await early.reload();
   await own.getByRole("heading", { name: "Morning ensemble" }).waitFor();
   const dashboard = await clickAction(organizer, "Refresh status", "organizer");
   assert.deepEqual(dashboard.cohorts[0].commitmentPlan.tiers.map((tier) => tier.remainingSpots), [0, 58]);
-  assert.equal(dashboard.cohorts[0].joinedCount, 2);
+  assert.deepEqual(dashboard.cohorts[0].commitmentPlan.tiers.map((tier) => tier.requestsReceived), [2, 1]);
+  assert.equal(dashboard.cohorts[0].joinedCount, 3);
+  await organizer.getByRole("row", { name: /fresh@example.test.*Waitlisted/ }).waitFor();
+  await organizer.getByRole("row", { name: /open-tier@example.test.*Planning spot allocated/ }).waitFor();
+
+  psql("-c", "UPDATE tabehodai_cohort.cohorts SET join_expires_at = now() - interval '1 minute'");
+  const privateStatuses = [];
+  for (const page of [duplicate, fresh, openTier]) {
+    await page.reload();
+    const status = await clickAction(page, "Refresh status", "member");
+    await page.getByRole("region", { name: "Your tier request" }).getByText(/Request received/).waitFor();
+    assert.ok(!("interestCount" in status) && !("commitmentAllocation" in status));
+    privateStatuses.push(status);
+  }
+  assert.deepEqual(privateStatuses[0], privateStatuses[1]);
+  assert.deepEqual(Object.keys(privateStatuses[0]).sort(), Object.keys(privateStatuses[2]).sort());
 });

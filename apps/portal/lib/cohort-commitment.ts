@@ -11,6 +11,7 @@ export type CommitmentTierDraft = {
 export type CommitmentTier = CommitmentTierDraft & {
   id: number;
   remainingSpots?: number;
+  requestsReceived?: number;
   plannedConcurrentRequestsNow: number;
   nextOpeningAt: string | null;
 };

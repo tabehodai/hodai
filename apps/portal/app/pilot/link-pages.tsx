@@ -71,7 +71,7 @@ function SignupLink({ token }: { token?: string | null }) {
         {signup && open && !signup.hasSignup && (testCheckout
           ? "Reserve one seat and try Stripe checkout with a test card."
           : recruiting
-          ? plan ? "Choose one of your organizer’s proposed tiers." : signup.invite.peakPlan?.acceptingVotes
+          ? plan ? "Request one of your organizer’s proposed tiers." : signup.invite.peakPlan?.acceptingVotes
             ? "Register your interest to tell the organizer which weekly times work for you."
             : "Register your interest. Access depends on funding and available capacity."
           : "Want in? Confirm your email to claim a seat.")}
@@ -103,7 +103,7 @@ function SignupLink({ token }: { token?: string | null }) {
               </div>
               {plan && <SelectTier plan={plan} />}
               <div className="pilot-actions">
-                <button disabled={saving}>{saving ? "Submitting…" : testCheckout ? "Continue to test checkout" : plan ? "Register for this tier" : recruiting ? "Register interest" : "Join pilot"}</button>
+                <button disabled={saving}>{saving ? "Submitting…" : testCheckout ? "Continue to test checkout" : plan ? "Request this tier" : recruiting ? "Register interest" : "Join pilot"}</button>
                 {error && <p className="error" role="alert">{error}</p>}
               </div>
             </form>

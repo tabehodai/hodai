@@ -219,12 +219,13 @@ With a cap of zero, that period is closed to new requests. Overlapping peak
 windows share the same cap. Caps apply to requests in flight. Session
 duration and model context are separate.
 
-Publish tiers while signup is open. Friends choose one tier while spots are
-available and can review its terms and next opening in their signup browser.
-Earlier signups can choose a tier from their status page. Published terms
-and a recorded choice stay fixed. The organizer can see exact remaining
-spots for each tier. The spot counts you set determine enrollment capacity.
-Recruiting cohorts without published tiers keep their 50-interest limit.
+Publish tiers while signup is open. Friends request one tier and can review
+its terms and next opening in their signup browser. Earlier signups can
+request a tier from their status page. Published terms and recorded requests
+stay fixed. The receipt acknowledges the request. The organizer can see the
+waitlist and exact remaining spots for each tier. The spot counts you set
+determine enrollment capacity. Recruiting cohorts without published tiers
+keep their 50-interest limit.
 The dashboard shows a preview of unverified addresses for larger plans.
 
 A planning spot records interest under the proposed terms. Service requires

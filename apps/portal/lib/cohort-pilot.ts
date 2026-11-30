@@ -55,7 +55,14 @@ export type Invite = CohortFacts & { id: string; peakPlan?: PeakPlan };
 export type Cohort = Invite & {
   peakPlan?: OrganizerPeakPlan;
   joinedCount: number;
-  members: { id: string; email: string; confirmedAt: string | null; testPaymentState?: TestPaymentState }[];
+  members: {
+    id: string;
+    email: string;
+    confirmedAt: string | null;
+    testPaymentState?: TestPaymentState;
+    requestedCommitmentTierId?: number;
+    commitmentAllocation?: "allocated" | "waitlisted";
+  }[];
   inviteUrl: string;
   attentionCode?: string | null;
   testQuote?: TestCheckoutQuote;

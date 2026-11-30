@@ -52,7 +52,8 @@ function setup() {
              tabehodai_cohort.stripe_test_prices,
              tabehodai_cohort.stripe_test_runpod_quotes,
              tabehodai_cohort.cohort_peak_plans, tabehodai_cohort.cohort_peak_windows, tabehodai_cohort.cohort_peak_votes,
-             tabehodai_cohort.cohort_commitment_plans, tabehodai_cohort.cohort_commitment_tiers, tabehodai_cohort.cohort_commitment_enrollments,
+             tabehodai_cohort.cohort_commitment_plans, tabehodai_cohort.cohort_commitment_tiers,
+             tabehodai_cohort.cohort_commitment_requests, tabehodai_cohort.cohort_commitment_enrollments,
              tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
@@ -282,29 +283,42 @@ test("authored tiers enroll more than 50 friends and serialize each last spot", 
     CASE WHEN n < 36 THEN 1 ELSE 2 END) FROM generate_series(0, 58) n`);
   const first = address("race-one@example.test");
   const second = address("race-two@example.test");
-  const contenders = await Promise.allSettled([first, second].map((p) => web("join_cohort", invite, p.email, p.receipt, planId, 3)));
-  assert.equal(contenders.filter((result) => result.status === "fulfilled").length, 1);
-  assert.match(contenders.find((result) => result.status === "rejected").reason.stderr, /TH411/);
-  const winner = contenders[0].status === "fulfilled" ? first : second;
-  assert.equal((await web("join_cohort", invite, winner.email, winner.receipt, planId, 3)).selectedCommitmentTierId, 3);
-  await rejects(web("join_cohort", invite, winner.email, hash("masked-full"), planId, 3), "TH411");
-  await rejects(web("join_cohort", invite, "fresh-full@example.test", hash("fresh-full"), planId, 3), "TH411");
-  const masked = await web("join_cohort", invite, winner.email, hash("masked-open"), planId, 2);
+  const contenders = await Promise.all([first, second].map((p) => web("join_cohort", invite, p.email, p.receipt, planId, 3)));
+  assert.ok(contenders.every((result) => result.selectedCommitmentTierId === 3 && !("commitmentAllocation" in result)));
+  assert.equal(await query(null, `SELECT count(*) FROM tabehodai_cohort.cohort_commitment_enrollments
+    WHERE cohort_id = '${id}' AND tier_id = 3`), "1");
+  const duplicate = address(first.email);
+  const full = address("fresh-full@example.test");
+  for (const candidate of [duplicate, full]) {
+    const result = await web("join_cohort", invite, candidate.email, candidate.receipt, planId, 3);
+    assert.equal(result.selectedCommitmentTierId, 3);
+    assert.ok(!("commitmentAllocation" in result));
+    await rejects(web("choose_commitment_tier", id, candidate.receipt, planId, 2, null), "TH409");
+  }
+  await rejects(query("web", "SELECT * FROM tabehodai_cohort.cohort_commitment_requests"), "42501");
+  const masked = await web("join_cohort", invite, first.email, hash("masked-open"), planId, 2);
   assert.equal(masked.selectedCommitmentTierId, 2);
-  assert.equal(await web("member_status", hash("masked-open")), null);
+  assert.equal((await web("member_status", hash("masked-open"))).selectedCommitmentTierId, 2);
 
-  const receipt = await web("member_status", winner.receipt);
+  const receipt = await web("member_status", first.receipt);
   const forOrganizer = await web("cohort_status", owner, id);
   const forInvite = await web("invite_status", invite);
   assert.equal(receipt.selectedCommitmentTierId, 3);
   assert.ok(!("selectedCommitmentTierId" in forInvite));
   assert.ok(!("selectedCommitmentTierId" in forOrganizer));
-  assert.equal(forOrganizer.joinedCount, 61);
+  assert.equal(forOrganizer.joinedCount, 63);
   // Roster previews do not turn into unbounded payloads when a plan is large.
   assert.equal(forOrganizer.members.length, 20);
   assert.deepEqual(forOrganizer.commitmentPlan.tiers.map((tier) => tier.remainingSpots), [0, 1, 0]);
-  assert.ok(forInvite.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier)));
-  assert.ok(receipt.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier)));
+  assert.deepEqual(forOrganizer.commitmentPlan.tiers.map((tier) => tier.requestsReceived), [37, 23, 3]);
+  assert.equal(forOrganizer.members.find((member) => member.email === early.email).commitmentAllocation, "allocated");
+  assert.ok(forInvite.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier) && !("requestsReceived" in tier)));
+  for (const candidate of [first, second, duplicate, full]) {
+    const own = await web("member_status", candidate.receipt);
+    assert.equal(own.selectedCommitmentTierId, 3);
+    assert.ok(!("commitmentAllocation" in own));
+    assert.ok(own.commitmentPlan.tiers.every((tier) => !("remainingSpots" in tier) && !("requestsReceived" in tier)));
+  }
   assert.equal(await take(), null);
   assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
 

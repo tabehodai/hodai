@@ -199,6 +199,7 @@ function memberLabel(member: Member) {
   if (member.state === "ending") return "This cohort is ending";
   if (member.testPaymentState === "pending") return "Test checkout pending";
   if (member.testCheckout) return canJoin(member) ? "Your test checkout" : "Signups are closed";
+  if (member.selectedCommitmentTierId) return "Tier request received";
   if (member.fundingApproved === false) return "Interest registered";
   if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
   if (member.state === "active") return "Access is ready";
@@ -218,6 +219,7 @@ function memberDetail(member: Member) {
     return "Try checkout with a Stripe test card. This seat is for checkout testing only.";
   }
   if (accessExpired(member) || member.state === "ending" || member.state === "ended" || member.state === "failed") return null;
+  if (member.commitmentPlan) return null;
   if (member.fundingApproved === false) return canJoin(member)
     ? "Your organizer can see your signup. Access depends on funding and available capacity."
     : "Your organizer can see your signup.";
