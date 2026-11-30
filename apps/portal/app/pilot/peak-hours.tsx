@@ -21,7 +21,7 @@ function minuteOfDay(input: FormDataEntryValue | null) {
   return hour * 60 + minute;
 }
 
-function WeeklyTime({ window }: { window: PeakWindow }) {
+export function WeeklyTime({ window }: { window: WeeklyWindow }) {
   return (
     <strong>
       {weekdays[window.weekday - 1]} {formatMinute(window.startMinute)}–{formatMinute(window.endMinute)}

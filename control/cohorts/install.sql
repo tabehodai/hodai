@@ -115,6 +115,49 @@ CREATE TABLE IF NOT EXISTS cohort_peak_votes (
   FOREIGN KEY (cohort_id, window_id) REFERENCES cohort_peak_windows ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS cohort_commitment_plans (
+  cohort_id uuid PRIMARY KEY REFERENCES cohorts ON DELETE CASCADE,
+  plan_id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+  published_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  input_hash bytea NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cohort_commitment_tiers (
+  cohort_id uuid NOT NULL REFERENCES cohort_commitment_plans ON DELETE CASCADE,
+  tier_id integer NOT NULL CHECK (tier_id BETWEEN 1 AND 8),
+  name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 48 AND name !~ '[[:cntrl:]]'),
+  spots integer NOT NULL CHECK (spots > 0),
+  off_peak_requests integer NOT NULL CHECK (off_peak_requests >= 0),
+  peak_requests integer NOT NULL CHECK (peak_requests >= 0),
+  peak_window_ids integer[] NOT NULL,
+  PRIMARY KEY (cohort_id, tier_id),
+  CHECK (off_peak_requests > 0 OR peak_requests > 0),
+  CHECK ((off_peak_requests = peak_requests) = (cardinality(peak_window_ids) = 0))
+);
+
+-- A receipt acknowledges a tier request independently of roster deduplication or allocation.
+CREATE TABLE IF NOT EXISTS cohort_commitment_requests (
+  receipt_hash text PRIMARY KEY CHECK (receipt_hash ~ '^[0-9a-f]{64}$'),
+  cohort_id uuid NOT NULL,
+  tier_id integer NOT NULL,
+  FOREIGN KEY (cohort_id, tier_id) REFERENCES cohort_commitment_tiers ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS cohort_commitment_request_tier_idx
+  ON cohort_commitment_requests (cohort_id, tier_id);
+
+CREATE TABLE IF NOT EXISTS cohort_commitment_enrollments (
+  cohort_id uuid NOT NULL,
+  member_id uuid NOT NULL,
+  tier_id integer NOT NULL,
+  PRIMARY KEY (cohort_id, member_id),
+  FOREIGN KEY (cohort_id, member_id) REFERENCES members (cohort_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (cohort_id, tier_id) REFERENCES cohort_commitment_tiers ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS cohort_commitment_enrollment_tier_idx
+  ON cohort_commitment_enrollments (cohort_id, tier_id);
+
 -- Retain the former input table for existing installations and release rollback.
 CREATE TABLE IF NOT EXISTS stripe_test_prices (
   duration_seconds integer PRIMARY KEY CHECK (duration_seconds BETWEEN 1 AND 2592000),
@@ -429,7 +472,7 @@ AS $body$
     AND NOT EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id)
 $body$;
 
-CREATE OR REPLACE FUNCTION next_peak_window(text, integer, integer, integer, timestamptz)
+CREATE OR REPLACE FUNCTION peak_window_occurrences(text, integer, integer, integer, timestamptz)
 RETURNS TABLE(starts_at timestamptz, ends_at timestamptz) LANGUAGE sql STABLE
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
@@ -437,7 +480,7 @@ AS $body$
     SELECT ($5 AT TIME ZONE $1)::date AS local_date
   ), matching_days AS (
     SELECT local_date + (($2 - extract(isodow FROM local_date)::integer + 7) % 7) + 7 * week AS window_date
-    FROM today CROSS JOIN generate_series(0, 2) AS weeks(week)
+    FROM today CROSS JOIN generate_series(-1, 2) AS weeks(week)
   ), civil_times AS (
     SELECT window_date + make_interval(mins => $3) AS local_start,
            window_date + make_interval(mins => $4 + CASE WHEN $4 < $3 THEN 1440 ELSE 0 END) AS local_end
@@ -449,9 +492,17 @@ AS $body$
   SELECT start_at, end_at FROM instants
   -- A nonexistent endpoint skips that week. PostgreSQL chooses the later
   -- instant for a repeated endpoint during the fall transition.
-  WHERE start_at >= $5 AND end_at > start_at
+  WHERE end_at > start_at
     AND start_at AT TIME ZONE $1 = local_start AND end_at AT TIME ZONE $1 = local_end
-  ORDER BY start_at LIMIT 1
+$body$;
+
+CREATE OR REPLACE FUNCTION next_peak_window(text, integer, integer, integer, timestamptz)
+RETURNS TABLE(starts_at timestamptz, ends_at timestamptz) LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT occurrence.starts_at, occurrence.ends_at
+  FROM peak_window_occurrences($1, $2, $3, $4, $5) occurrence
+  WHERE occurrence.starts_at >= $5 ORDER BY occurrence.starts_at LIMIT 1
 $body$;
 
 CREATE OR REPLACE FUNCTION peak_status(c cohorts, receipt_member uuid, include_totals boolean)
@@ -479,6 +530,64 @@ AS $body$
   FROM cohort_peak_plans plan WHERE plan.cohort_id = c.id AND recruiting_interest_limit(c) IS NOT NULL
 $body$;
 
+CREATE OR REPLACE FUNCTION commitment_tier_timing(t cohort_commitment_tiers, zone text, as_of timestamptz)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  WITH peak_periods AS (
+    SELECT unnest(range_agg(tstzrange(o.starts_at, o.ends_at))) AS period
+    FROM cohort_peak_windows w
+    CROSS JOIN LATERAL peak_window_occurrences(zone, w.weekday, w.start_minute, w.end_minute, as_of) o
+    WHERE w.cohort_id = t.cohort_id AND w.window_id = ANY(t.peak_window_ids)
+  ), timing AS (
+    SELECT
+      (SELECT upper(period) FROM peak_periods WHERE period @> as_of) AS current_peak_end,
+      (SELECT min(lower(period)) FROM peak_periods WHERE lower(period) > as_of) AS next_peak_start
+  )
+  SELECT jsonb_build_object(
+    'plannedConcurrentRequestsNow', CASE WHEN current_peak_end IS NULL THEN t.off_peak_requests ELSE t.peak_requests END,
+    'nextOpeningAt', CASE
+      WHEN current_peak_end IS NULL AND t.off_peak_requests = 0 THEN next_peak_start
+      WHEN current_peak_end IS NOT NULL AND t.peak_requests = 0 THEN current_peak_end
+    END
+  ) FROM timing
+$body$;
+
+-- The immutable terms projection is the proposed policy. Capacity approval and
+-- an authorized runtime will need to bind to this exact plan and tier identity.
+CREATE OR REPLACE FUNCTION commitment_status(c cohorts, receipt_member uuid, include_totals boolean)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT jsonb_build_object('commitmentPlan', jsonb_build_object(
+    'schemaVersion', 1, 'status', 'proposed', 'planId', p.plan_id, 'timeZone', peak.time_zone,
+    'windows', coalesce((SELECT jsonb_agg(jsonb_build_object(
+      'id', w.window_id, 'weekday', w.weekday, 'startMinute', w.start_minute, 'endMinute', w.end_minute
+    ) ORDER BY w.window_id) FROM cohort_peak_windows w WHERE w.cohort_id = c.id AND w.chosen AND EXISTS (
+      SELECT FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id AND w.window_id = ANY(t.peak_window_ids)
+    )), '[]'::jsonb),
+    'tiers', (SELECT jsonb_agg(jsonb_build_object(
+      'id', t.tier_id, 'name', t.name, 'spots', t.spots, 'offPeakConcurrentRequests', t.off_peak_requests,
+      'peakConcurrentRequests', t.peak_requests, 'peakWindowIds', t.peak_window_ids
+    ) || commitment_tier_timing(t, peak.time_zone, statement_timestamp())
+      || CASE WHEN include_totals THEN jsonb_build_object('remainingSpots', t.spots - (
+        SELECT count(*) FROM cohort_commitment_enrollments e WHERE e.cohort_id = c.id AND e.tier_id = t.tier_id
+      ), 'requestsReceived', (
+        SELECT count(*) FROM cohort_commitment_requests r JOIN members m
+          ON m.cohort_id = r.cohort_id AND m.receipt_hash = r.receipt_hash
+        WHERE r.cohort_id = c.id AND r.tier_id = t.tier_id
+      )) ELSE '{}'::jsonb END ORDER BY t.tier_id)
+    FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id)
+  )) || CASE WHEN receipt_member IS NOT NULL THEN jsonb_build_object('selectedCommitmentTierId', (
+    SELECT r.tier_id FROM cohort_commitment_requests r JOIN members m ON m.receipt_hash = r.receipt_hash
+    WHERE r.cohort_id = c.id AND m.cohort_id = c.id AND m.id = receipt_member
+  )) ELSE '{}'::jsonb END
+  FROM cohort_commitment_plans p LEFT JOIN cohort_peak_plans peak ON peak.cohort_id = p.cohort_id AND EXISTS (
+    SELECT FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id AND cardinality(t.peak_window_ids) > 0
+  )
+  WHERE p.cohort_id = c.id AND recruiting_interest_limit(c) IS NOT NULL
+$body$;
+
 CREATE OR REPLACE FUNCTION public_status(c cohorts)
 RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -498,7 +607,8 @@ AS $body$
   ), '{}'::jsonb) || coalesce((
     SELECT jsonb_build_object('interestLimit', interest_limit) WHERE interest_limit IS NOT NULL
   ), '{}'::jsonb)
-  FROM (SELECT recruiting_interest_limit(c) AS interest_limit) limits
+  FROM (SELECT CASE WHEN NOT EXISTS (SELECT FROM cohort_commitment_plans p WHERE p.cohort_id = c.id)
+          THEN recruiting_interest_limit(c) END AS interest_limit) limits
   LEFT JOIN members m ON m.cohort_id = c.id
   GROUP BY interest_limit
 $body$;
@@ -513,7 +623,16 @@ AS $body$
                          CASE WHEN EXISTS (SELECT FROM stripe_test_cohorts p WHERE p.cohort_id = c.id)
                            THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
                            ELSE '{}'::jsonb END
-                        ORDER BY m.joined_at, m.id) FROM members m WHERE m.cohort_id = c.id),
+                         || CASE WHEN r.tier_id IS NOT NULL THEN jsonb_build_object(
+                           'requestedCommitmentTierId', r.tier_id,
+                           'commitmentAllocation', CASE WHEN e.tier_id IS NULL THEN 'waitlisted' ELSE 'allocated' END
+                         ) ELSE '{}'::jsonb END
+                        ORDER BY m.joined_at, m.id) FROM (
+        SELECT * FROM members WHERE cohort_id = c.id ORDER BY joined_at, id LIMIT CASE
+          WHEN EXISTS (SELECT FROM cohort_commitment_plans p WHERE p.cohort_id = c.id) THEN 20
+        END
+      ) m LEFT JOIN cohort_commitment_requests r ON r.cohort_id = c.id AND r.receipt_hash = m.receipt_hash
+      LEFT JOIN cohort_commitment_enrollments e ON e.cohort_id = c.id AND e.member_id = m.id),
       '[]'::jsonb
     ),
     'attentionCode', coalesce(
@@ -526,6 +645,7 @@ AS $body$
     SELECT jsonb_build_object('testQuote', p.quote)
     FROM stripe_test_cohorts p WHERE p.cohort_id = c.id AND p.quote IS NOT NULL
   ), '{}'::jsonb) || coalesce(peak_status(c, NULL, true), '{}'::jsonb)
+  || coalesce(commitment_status(c, NULL, true), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION receipt_status(c cohorts, m members)
@@ -547,6 +667,7 @@ AS $body$
     THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
     ELSE '{}'::jsonb END
   || coalesce(peak_status(c, m.id, false), '{}'::jsonb)
+  || coalesce(commitment_status(c, m.id, false), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION cohort_offer(boolean)
@@ -787,6 +908,81 @@ BEGIN
 END
 $body$;
 
+CREATE OR REPLACE FUNCTION publish_commitment_plan(text, uuid, jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  current_plan cohort_commitment_plans%ROWTYPE;
+  draft jsonb;
+  draft_hash bytea;
+  next_tier integer := 0;
+  chosen_windows integer[];
+  requested_windows integer[];
+  tier_name text;
+  off_peak integer;
+  peak integer;
+BEGIN
+  SELECT * INTO c FROM cohorts WHERE id = $2 AND owner_id = $1 FOR UPDATE;
+  IF NOT FOUND OR recruiting_interest_limit(c) IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Planning cohort unavailable';
+  END IF;
+  IF jsonb_typeof($3) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid tier list';
+  END IF;
+  IF jsonb_array_length($3) NOT BETWEEN 1 AND 8 OR octet_length($3::text) > 6144 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid tier list';
+  END IF;
+  draft_hash := sha256(convert_to($3::text, 'UTF8'));
+
+  SELECT * INTO current_plan FROM cohort_commitment_plans WHERE cohort_id = c.id;
+  IF FOUND THEN
+    IF current_plan.input_hash = draft_hash THEN RETURN private_status(c); END IF;
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Commitment plan is already published';
+  END IF;
+  IF c.state <> 'open' OR c.join_expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Signup is closed';
+  END IF;
+  chosen_windows := ARRAY(SELECT window_id FROM cohort_peak_windows WHERE cohort_id = c.id AND chosen);
+  INSERT INTO cohort_commitment_plans (cohort_id, input_hash) VALUES (c.id, draft_hash);
+
+  FOR draft IN SELECT value FROM jsonb_array_elements($3) LOOP
+    tier_name := btrim(draft->>'name');
+    IF jsonb_typeof(draft->'name') IS DISTINCT FROM 'string' OR length(tier_name) NOT BETWEEN 1 AND 48
+       OR tier_name ~ '[[:cntrl:]]' OR EXISTS (SELECT FROM cohort_commitment_tiers
+         WHERE cohort_id = c.id AND lower(name) = lower(tier_name))
+       OR jsonb_typeof(draft->'peakWindowIds') IS DISTINCT FROM 'array'
+       OR EXISTS (SELECT FROM unnest(ARRAY['spots', 'offPeakConcurrentRequests', 'peakConcurrentRequests']) AS fields(key)
+                  WHERE NOT CASE WHEN jsonb_typeof(draft->key) = 'number' AND (draft->>key) ~ '^[0-9]{1,10}$'
+                    THEN (draft->>key)::numeric <= 2147483647 ELSE false END) THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid commitment tier';
+    END IF;
+    IF jsonb_array_length(draft->'peakWindowIds') > 2 OR EXISTS (
+      SELECT FROM jsonb_array_elements(draft->'peakWindowIds') AS window_ids(id)
+      WHERE jsonb_typeof(id) <> 'number' OR id::text !~ '^[1-4]$'
+    ) THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Choose finalized peak windows';
+    END IF;
+    requested_windows := ARRAY(SELECT DISTINCT id::integer
+      FROM jsonb_array_elements(draft->'peakWindowIds') AS window_ids(id) ORDER BY id::integer);
+    peak := (draft->>'peakConcurrentRequests')::integer;
+    off_peak := (draft->>'offPeakConcurrentRequests')::integer;
+    IF (draft->>'spots')::integer = 0 OR (peak = 0 AND off_peak = 0)
+       OR (peak = off_peak) <> (cardinality(requested_windows) = 0)
+       OR NOT requested_windows <@ chosen_windows
+       OR cardinality(requested_windows) <> jsonb_array_length(draft->'peakWindowIds') THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid spots, request limits or peak windows';
+    END IF;
+    next_tier := next_tier + 1;
+    INSERT INTO cohort_commitment_tiers
+      (cohort_id, tier_id, name, spots, off_peak_requests, peak_requests, peak_window_ids)
+    VALUES (c.id, next_tier, tier_name, (draft->>'spots')::integer, off_peak, peak, requested_windows);
+  END LOOP;
+  RETURN private_status(c);
+END
+$body$;
+
 CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean, text)
 RETURNS jsonb LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -876,7 +1072,8 @@ CREATE OR REPLACE FUNCTION invite_status(text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
-  SELECT public_status(c) || coalesce(peak_status(c, NULL, false), '{}'::jsonb) FROM cohorts c
+  SELECT public_status(c) || coalesce(peak_status(c, NULL, false), '{}'::jsonb)
+    || coalesce(commitment_status(c, NULL, false), '{}'::jsonb) FROM cohorts c
   WHERE valid_hash($1) AND c.invite_hash = $1 AND c.join_expires_at > clock_timestamp()
 $body$;
 
@@ -887,11 +1084,17 @@ AS $body$
 DECLARE
   m members%ROWTYPE;
   c cohorts%ROWTYPE;
+  r cohort_commitment_requests%ROWTYPE;
 BEGIN
-  SELECT * INTO m FROM members WHERE valid_hash($1) AND receipt_hash = $1;
-  IF NOT FOUND THEN
-    RETURN NULL;
+  IF NOT valid_hash($1) THEN RETURN NULL; END IF;
+  SELECT * INTO r FROM cohort_commitment_requests WHERE receipt_hash = $1;
+  IF FOUND THEN
+    SELECT * INTO c FROM cohorts WHERE id = r.cohort_id;
+    SELECT * INTO m FROM members WHERE cohort_id = c.id AND receipt_hash = $1;
+    RETURN receipt_status(c, m) || jsonb_build_object('selectedCommitmentTierId', r.tier_id);
   END IF;
+  SELECT * INTO m FROM members WHERE receipt_hash = $1;
+  IF NOT FOUND THEN RETURN NULL; END IF;
 
   -- A join admitted before the deadline can still be writing. Wait for the
   -- cohort lock, then count in a fresh read-committed snapshot.
@@ -899,6 +1102,7 @@ BEGIN
     SELECT * INTO c FROM cohorts
     WHERE id = m.cohort_id AND NOT funding_approved AND join_expires_at <= statement_timestamp()
       AND NOT EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = m.cohort_id)
+      AND NOT EXISTS (SELECT FROM cohort_commitment_plans WHERE cohort_id = m.cohort_id)
     FOR SHARE;
     IF FOUND THEN
       RETURN receipt_status(c, m) || '{"joinedCountSettled":true}'::jsonb;
@@ -910,7 +1114,81 @@ BEGIN
 END
 $body$;
 
-CREATE OR REPLACE FUNCTION join_cohort(text, text, text)
+-- A signed pre-plan signup may still see proposed terms after signup closes,
+-- even when the shared invite coalesced its address with an earlier signup.
+CREATE OR REPLACE FUNCTION commitment_signup_preview(uuid, text)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT receipt_status(c, NULL::members) || '{"selectedCommitmentTierId":null}'::jsonb
+  FROM cohorts c JOIN cohort_commitment_plans p ON p.cohort_id = c.id
+  WHERE c.id = $1 AND valid_hash($2) AND c.invite_hash = $2
+    AND recruiting_interest_limit(c) IS NOT NULL
+$body$;
+
+-- All callers hold the cohort row lock until the request and any allocation
+-- are stored. Eligibility and availability never affect the acknowledgment.
+CREATE OR REPLACE FUNCTION request_commitment_tier(c cohorts, m members, receipt text, plan_id uuid, wanted_tier integer)
+RETURNS integer LANGUAGE plpgsql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  tier cohort_commitment_tiers%ROWTYPE;
+  existing_tier integer;
+  current_plan_id uuid;
+BEGIN
+  SELECT p.plan_id INTO current_plan_id FROM cohort_commitment_plans p WHERE p.cohort_id = c.id;
+  IF (plan_id IS NOT NULL OR wanted_tier IS NOT NULL) AND plan_id IS DISTINCT FROM current_plan_id THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH428', MESSAGE = 'Choose a tier from the published plan';
+  END IF;
+  SELECT r.tier_id INTO existing_tier FROM cohort_commitment_requests r
+  WHERE r.cohort_id = c.id AND r.receipt_hash = receipt;
+  IF FOUND THEN
+    IF wanted_tier IS NULL OR wanted_tier = existing_tier THEN RETURN existing_tier; END IF;
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'A tier is already requested';
+  END IF;
+  IF c.state <> 'open' OR c.join_expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Enrollment is closed';
+  END IF;
+  SELECT * INTO tier FROM cohort_commitment_tiers t
+  WHERE t.cohort_id = c.id AND t.tier_id = wanted_tier;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH428', MESSAGE = 'Choose a tier from the published plan';
+  END IF;
+  INSERT INTO cohort_commitment_requests (receipt_hash, cohort_id, tier_id) VALUES (receipt, c.id, tier.tier_id);
+  IF m.id IS NOT NULL AND (SELECT count(*) FROM cohort_commitment_enrollments e
+    WHERE e.cohort_id = c.id AND e.tier_id = tier.tier_id) < tier.spots THEN
+    INSERT INTO cohort_commitment_enrollments (cohort_id, member_id, tier_id) VALUES (c.id, m.id, tier.tier_id);
+  END IF;
+  RETURN tier.tier_id;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION choose_commitment_tier(uuid, text, uuid, integer, text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+  tier integer;
+BEGIN
+  IF NOT valid_hash($2) THEN RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Enrollment plan unavailable'; END IF;
+  SELECT * INTO c FROM cohorts WHERE id = $1 AND (invite_hash = $5
+    OR EXISTS (SELECT FROM members WHERE cohort_id = $1 AND receipt_hash = $2)
+    OR EXISTS (SELECT FROM cohort_commitment_requests WHERE cohort_id = $1 AND receipt_hash = $2)) FOR UPDATE;
+  IF NOT FOUND OR recruiting_interest_limit(c) IS NULL OR NOT EXISTS (
+    SELECT FROM cohort_commitment_plans p WHERE p.cohort_id = c.id
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Enrollment plan unavailable';
+  END IF;
+  SELECT * INTO m FROM members WHERE cohort_id = c.id AND receipt_hash = $2;
+  tier := request_commitment_tier(c, m, $2, $3, $4);
+  RETURN receipt_status(c, m) || jsonb_build_object('selectedCommitmentTierId', tier);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION join_cohort(text, text, text, uuid, integer)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
@@ -919,6 +1197,7 @@ DECLARE
   m members%ROWTYPE;
   normalized_email text := lower(btrim($2) COLLATE "C");
   joined timestamptz;
+  tier integer;
 BEGIN
   IF NOT valid_hash($1) OR NOT valid_hash($3) OR normalized_email IS NULL
      OR octet_length(normalized_email) > 254 OR length(split_part(normalized_email, '@', 1)) > 64
@@ -930,6 +1209,23 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Invitation unavailable';
   END IF;
+
+  IF recruiting_interest_limit(c) IS NOT NULL AND EXISTS (
+    SELECT FROM cohort_commitment_plans p WHERE p.cohort_id = c.id
+  ) THEN
+    IF NOT EXISTS (SELECT FROM cohort_commitment_requests r WHERE r.receipt_hash = $3)
+       AND NOT EXISTS (SELECT FROM members WHERE receipt_hash = $3) THEN
+      INSERT INTO members (cohort_id, email, receipt_hash, joined_at)
+      VALUES (c.id, normalized_email, $3, clock_timestamp()) ON CONFLICT DO NOTHING;
+    END IF;
+    SELECT * INTO m FROM members WHERE cohort_id = c.id AND receipt_hash = $3;
+    tier := request_commitment_tier(c, m, $3, $4, $5);
+    RETURN receipt_status(c, NULL::members) || jsonb_build_object('selectedCommitmentTierId', tier);
+  END IF;
+  IF $4 IS NOT NULL OR $5 IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH428', MESSAGE = 'Enrollment terms changed';
+  END IF;
+
   SELECT * INTO m FROM members WHERE cohort_id = c.id AND email = normalized_email;
   IF FOUND AND m.receipt_hash = $3 THEN
     RETURN receipt_status(c, m);
@@ -958,6 +1254,11 @@ BEGIN
   RETURN receipt_status(c, NULL::members);
 END
 $body$;
+
+CREATE OR REPLACE FUNCTION join_cohort(text, text, text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT join_cohort($1, $2, $3, NULL, NULL) $body$;
 
 -- Only funded cohorts verify and admit contacts, then queue at the seat threshold.
 CREATE OR REPLACE FUNCTION confirm_contact(text)
@@ -1385,6 +1686,8 @@ GRANT EXECUTE ON FUNCTION
   create_recruiting_cohort(text, uuid, text, integer, integer, integer, text),
   stripe_test_offers(), stripe_test_quotes(), create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text, text),
   invite_status(text), join_cohort(text, text, text), member_status(text),
+  join_cohort(text, text, text, uuid, integer), publish_commitment_plan(text, uuid, jsonb),
+  choose_commitment_tier(uuid, text, uuid, integer, text), commitment_signup_preview(uuid, text),
   publish_peak_windows(text, uuid, text, integer[], integer[], integer[]),
   choose_peak_windows(text, uuid, integer[]), save_peak_preferences(text, integer[]),
   confirm_contact(text), redeem_claim(text)

@@ -132,15 +132,16 @@ export function CohortFacts({ cohort, progress }: {
     <dl className="pilot-facts">
       <div><dt>{recruiting ? "Planned model" : "Model"}</dt><dd><code>{cohort.model}</code></dd></div>
       <div><dt>{recruiting ? "Planned duration" : "Duration"}</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
-      <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
+      <div><dt>{cohort.commitmentPlan ? "Existing pilot seats" : recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
         ? `${checkout.paidCount} of ${cohort.memberCount} test payments recorded`
         : recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
       {cohort.interestLimit !== undefined && <div><dt>Planning signup limit</dt><dd>{cohort.interestLimit}</dd></div>}
+      {cohort.commitmentPlan && <div><dt>Proposed planning spots</dt><dd>{cohort.commitmentPlan.tiers.reduce((sum, tier) => sum + tier.spots, 0)}</dd></div>}
       {recruiting && progress?.interestCount !== undefined && (
         <div><dt>Interest signups</dt><dd>{progress.interestCount}</dd></div>
       )}
       {checkout && <div><dt>Test price per seat</dt><dd>{testPriceLabel(checkout)}</dd></div>}
-      <div><dt>{recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
+      <div><dt>{cohort.commitmentPlan ? "Existing pilot concurrent requests" : recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
       {progress ? (
         <div><dt>Signup deadline</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
       ) : cohort.state === "open" && (
@@ -198,6 +199,7 @@ function memberLabel(member: Member) {
   if (member.state === "ending") return "This cohort is ending";
   if (member.testPaymentState === "pending") return "Test checkout pending";
   if (member.testCheckout) return canJoin(member) ? "Your test checkout" : "Signups are closed";
+  if (member.selectedCommitmentTierId) return "Tier request received";
   if (member.fundingApproved === false) return "Interest registered";
   if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
   if (member.state === "active") return "Access is ready";
@@ -217,6 +219,7 @@ function memberDetail(member: Member) {
     return "Try checkout with a Stripe test card. This seat is for checkout testing only.";
   }
   if (accessExpired(member) || member.state === "ending" || member.state === "ended" || member.state === "failed") return null;
+  if (member.commitmentPlan) return null;
   if (member.fundingApproved === false) return canJoin(member)
     ? "Your organizer can see your signup. Access depends on funding and available capacity."
     : "Your organizer can see your signup.";

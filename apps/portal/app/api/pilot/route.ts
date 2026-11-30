@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
+import { commitmentTierId, MAX_COMMITMENT_TIERS } from "../../../lib/cohort-commitment";
 import { peakWindowDraft, peakWindowIds } from "../../../lib/cohort-peak";
 import type { Cohort, FriendSignupStatus, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
 import {
@@ -68,14 +69,15 @@ async function input(request: Request): Promise<Record<string, unknown> | null> 
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 1024) {
+      if (size > 6144) {
         await reader.cancel();
         return null;
       }
       text += decoder.decode(value, { stream: true });
     }
     const body = JSON.parse(text + decoder.decode());
-    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+    return body && typeof body === "object" && !Array.isArray(body)
+      && (size <= 1024 || body.action === "publish-commitment-plan") ? body : null;
   } catch {
     return null;
   } finally {
@@ -108,6 +110,17 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
 
   if (body.action === "publish-peak-windows" || body.action === "choose-peak-windows") {
     return await organizerPeakRequest(owner, body);
+  }
+  if (body.action === "publish-commitment-plan") {
+    const { cohortId, tiers } = body;
+    if (typeof cohortId !== "string" || !UUID.test(cohortId) || !Array.isArray(tiers)
+        || tiers.length < 1 || tiers.length > MAX_COMMITMENT_TIERS) {
+      return fail("Choose a cohort and add at least one tier.", 400);
+    }
+    const cohort = await cohortQuery<PrivateCohort>("publish_commitment_plan($1::text, $2::uuid, $3::jsonb)", [
+      owner, cohortId, JSON.stringify(tiers),
+    ]);
+    return reply(shareLink(cohort));
   }
 
   const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency, checkoutMode, testQuoteId } = body;
@@ -158,7 +171,7 @@ async function organizerPeakRequest(owner: string, body: Record<string, unknown>
 }
 
 async function inviteRequest(request: NextRequest, body: Record<string, unknown>) {
-  const { token, email } = body;
+  const { token, email, planId, tierId } = body;
   if (typeof token !== "string" || !TOKEN.test(token)) return fail("This signup link is unavailable.", 404);
 
   const invite = await findInvite(token);
@@ -175,17 +188,34 @@ async function inviteRequest(request: NextRequest, body: Record<string, unknown>
   if (typeof email !== "string" || email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
     return fail("Enter a valid email address.", 400);
   }
-  const member = await cohortQuery<PublicRecord<Member>>("join_cohort($1::text, $2::text, $3::text)", [
-    tokenHash(token), email.trim(), receiptHash(seed, invite.id),
-  ]);
-  const response = reply(publicRecord(member));
+  if (invite.commitmentPlan && (planId !== invite.commitmentPlan.planId || !commitmentTierId(tierId))) {
+    return fail("Choose a tier from the published plan.", 409);
+  }
+  const signup = [tokenHash(token), email.trim(), receiptHash(seed, invite.id)];
+  const member = publicRecord(invite.commitmentPlan
+    ? await cohortQuery<PublicRecord<Member>>(
+      "join_cohort($1::text, $2::text, $3::text, $4::uuid, $5::integer)", [...signup, planId, tierId])
+    : await cohortQuery<PublicRecord<Member>>("join_cohort($1::text, $2::text, $3::text)", signup));
+  const response = reply(receiptPreferences(request, seed, member));
   markSignup(response, invite.id, seed);
   return response;
 }
 
+function receiptPreferences(request: NextRequest, seed: string, member: FriendSignupStatus) {
+  if (member.commitmentPlan && member.peakPlan && !member.peakPlan.preferredWindowIds) {
+    member.peakPlan.preferredWindowIds = signupPreferences(request, member.cohortId, seed);
+  }
+  return member;
+}
+
 async function pendingMember(request: NextRequest, seed: string, cohortId: string): Promise<Member | null> {
   if (!submittedSignup(request, cohortId, seed)) return null;
-  const invite = await findInvite(inviteToken(cohortId));
+  const token = inviteToken(cohortId);
+  const preview = await cohortQuery<PublicRecord<Member> | null>(
+    "commitment_signup_preview($1::uuid, $2::text)", [cohortId, tokenHash(token)]);
+  if (preview) return receiptPreferences(request, seed, publicRecord(preview));
+
+  const invite = await findInvite(token);
   if (!invite) return null;
 
   const { id, peakPlan, ...facts } = invite;
@@ -193,6 +223,22 @@ async function pendingMember(request: NextRequest, seed: string, cohortId: strin
     ...facts, cohortId: id, confirmedAt: null, claimedAt: null, deliveryState: null,
     ...(peakPlan && { peakPlan: { ...peakPlan, preferredWindowIds: signupPreferences(request, cohortId, seed) } }),
   };
+}
+
+async function commitmentChoice(request: NextRequest, body: Record<string, unknown>) {
+  const { cohortId, planId, tierId } = body;
+  const seed = memberSeed(request);
+  if (!seed || typeof cohortId !== "string" || !UUID.test(cohortId)) return fail("Open your signup status to continue.", 404);
+  if (typeof planId !== "string" || !UUID.test(planId) || !commitmentTierId(tierId)) {
+    return fail("Choose a tier from the published plan.", 400);
+  }
+  const member = publicRecord(await cohortQuery<PublicRecord<Member>>(
+    "choose_commitment_tier($1::uuid, $2::text, $3::uuid, $4::integer, $5::text)", [
+      cohortId, receiptHash(seed, cohortId), planId, tierId,
+      submittedSignup(request, cohortId, seed) ? tokenHash(inviteToken(cohortId)) : null,
+    ],
+  ));
+  return reply(receiptPreferences(request, seed, member));
 }
 
 async function peakPreferenceRequest(request: NextRequest, body: Record<string, unknown>) {
@@ -209,7 +255,7 @@ async function peakPreferenceRequest(request: NextRequest, body: Record<string, 
   } catch (error) {
     if (dbCode(error) !== "TH404") throw error;
     // Duplicate-address submissions see the same receipt UI without changing the actual signup.
-    const pending = await pendingMember(request, seed, cohortId);
+    const pending = await findMember(seed, cohortId) ?? await pendingMember(request, seed, cohortId);
     const peakPlan = pending?.peakPlan;
     if (!peakPlan) return fail("This pilot link is unavailable.", 404);
     if (!peakPlan.acceptingVotes) return fail("This pilot link has expired or the cohort is closed.", 410);
@@ -302,6 +348,7 @@ export async function POST(request: NextRequest) {
       case "create":
       case "publish-peak-windows":
       case "choose-peak-windows":
+      case "publish-commitment-plan":
         return await organizerRequest(request, body);
       case "invite":
       case "join":
@@ -311,12 +358,14 @@ export async function POST(request: NextRequest) {
         return await checkoutRequest(request, body);
       case "save-peak-preferences":
         return await peakPreferenceRequest(request, body);
+      case "choose-commitment-tier":
+        return await commitmentChoice(request, body);
       case "member": {
         const seed = memberSeed(request);
         const { cohortId } = body;
         if (seed && typeof cohortId === "string" && UUID.test(cohortId)) {
           const member = await findMember(seed, cohortId);
-          if (member) return reply(member);
+          if (member) return reply(receiptPreferences(request, seed, member));
 
           // A duplicate-address signup still gets a pending view. It never sees
           // the other receipt's confirmation, delivery, or claim state.
@@ -349,6 +398,7 @@ export async function POST(request: NextRequest) {
       case "TH410": return fail("This pilot link has expired or the cohort is closed.", 410);
       case "TH412": return fail("The test price changed or expired. Refresh status to review the current price.", 412);
       case "TH422": return fail("This model, duration, or limit is no longer available. Refresh the cohort options.", 422);
+      case "TH428": return fail("The plan has changed. Refresh to choose a tier from the current plan.", 409);
       case "23505": return fail("This request conflicts with an existing cohort or signup.", 409);
       default: return fail("The pilot is temporarily unavailable. Try again shortly.", 503);
     }

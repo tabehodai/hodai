@@ -196,10 +196,8 @@ Use the same ID and password to return to the dashboard. The portal stores a
 salted password verifier and assigns each account a permanent cohort owner ID.
 
 Choose a planned model, duration and seat count, then share the signup link.
-Up to 50 friends can register interest for planning. The inference offer
-covers up to four seats, and the pilot operator arranges funding separately.
-The dashboard shows unverified signup addresses while the group recruits.
-Recruitment does not send mail or start inference access.
+The inference offer covers up to four seats, and the pilot operator arranges
+funding separately. Recruitment does not send mail or start inference access.
 
 Under **Plan peak hours**, publish two to four weekly windows in a named time
 zone. Friends can mark every time that works for them from their signup
@@ -212,6 +210,27 @@ An end time earlier than the start is on the next day. If either time falls
 in a daylight-saving gap, the portal skips that week. If a time occurs twice,
 the portal uses the later occurrence. Chosen times are for planning. Access
 requires funded seats and available capacity.
+
+Under **Author service tiers**, give each tier a name and set its planning
+spots and its total number of simultaneous requests per friend. For a limit
+that changes on a weekly schedule, finalize your peak hours first. Select
+the windows that apply and enter limits inside and outside those windows.
+With a cap of zero, that period is closed to new requests. Overlapping peak
+windows share the same cap. Caps apply to requests in flight. Session
+duration and model context are separate.
+
+Publish tiers while signup is open. Friends request one tier and can review
+its terms and next opening in their signup browser. Earlier signups can
+request a tier from their status page. Published terms and recorded requests
+stay fixed. The receipt acknowledges the request. The organizer can see the
+waitlist and exact remaining spots for each tier. The spot counts you set
+determine enrollment capacity. Recruiting cohorts without published tiers
+keep their 50-interest limit.
+The dashboard shows a preview of unverified addresses for larger plans.
+
+A planning spot records interest under the proposed terms. Service requires
+approved funding and verified capacity. The funded pilot keeps its existing
+four-seat limit.
 
 ### Run a funded cohort
 
