@@ -2,21 +2,23 @@
 
 Run the pilot on the host that runs the inference gateway, PostgreSQL, and the
 GPU runner client. This package uses one Next.js build, three service accounts,
-and a loopback Caddy origin for Cloudflare Tunnel. A static site can link to
-`/pilot` on the configured public pilot hostname.
+and a loopback Caddy origin for Cloudflare Tunnel. Caddy serves the landing
+page from `apps/site` and the portal at `/login` on the canonical hostname.
 
 | Endpoint | Listener | Access |
 | --- | --- | --- |
-| Pilot website | `127.0.0.1:18308` | Tunnel to the configured HTTPS hostname |
+| Website and portal | `127.0.0.1:18308` | Tunnel to the canonical and legacy HTTPS hostnames |
 | Member and organizer app | `127.0.0.1:18300` | Through the Caddy origin |
 | Inference operator console | `127.0.0.1:18301` | SSH port forward, then HTTP Basic |
 | Cohort worker | None | Local systemd service under the gateway operator account |
 
-The pilot website serves join, confirmation, access, and status pages. It also
-serves organizer sign-in. The app checks the signed organizer session for
-organizer actions and scopes them to that organizer. The operator console,
-runner control, and key-management commands stay on the host. Use the
-existing inference API ingress for member requests.
+The canonical hostname serves organizer sign-in, member access, and
+cohort signup, confirmation, access, and status pages. The app checks the
+signed organizer session for organizer actions and scopes them to that
+organizer. The legacy hostname still serves previously shared `/pilot` URLs
+and keeps their browser receipts on that hostname. The operator console,
+runner control, and key-management commands stay on the host. Use the existing
+inference API ingress for member requests.
 
 ## Prepare the host
 
@@ -133,11 +135,17 @@ to preserve credentials on later releases. Use root-owned files with mode
 as a single-quoted string. Percent-encode reserved characters in database
 credentials when using PostgreSQL URLs.
 
-- Set `TABEHODAI_PILOT_HOST` in `ingress.env` to the pilot's HTTPS hostname.
-  Use its full HTTPS origin as `TABEHODAI_PORTAL_ORIGIN` in `web.env` and
-  `worker.env`. Set `TABEHODAI_API_ORIGIN` in both files to the existing
-  public inference API origin. Fill in the private discovery origin in
-  `web.env` and `operator.env`.
+- Set `TABEHODAI_PUBLIC_HOST` and `TABEHODAI_PILOT_HOST` in `ingress.env` to
+  the canonical and legacy hostnames. Set `TABEHODAI_PORTAL_ORIGIN` in
+  `web.env` and `worker.env` to the live HTTPS origin used to issue links.
+  During a move from a live legacy hostname, keep that origin in both files
+  and set `TABEHODAI_PORTAL_LEGACY_ORIGIN` in `web.env` to the new origin
+  while verifying the new route. For a fresh installation with the canonical
+  hostname live, use the canonical origin in both files and set
+  `TABEHODAI_PORTAL_LEGACY_ORIGIN` to the exact legacy HTTPS origin.
+  Set `TABEHODAI_API_ORIGIN` in both files to the existing public inference
+  API origin. Fill in the private discovery origin in `web.env` and
+  `operator.env`.
 - Fill in the two existing gateway database logins and the two new pilot
   logins where the examples name them. The public web process gets only its
   own gateway usage projection and pilot web credentials.
@@ -192,25 +200,29 @@ bounds. Keep the allowance in the runner's private state directory.
 
 Run the config checks before starting the services. Start the worker only
 after its environment file is complete and launch is disabled. Set
-`pilot_host` in the shell to the hostname in `ingress.env`. Use the same
+`public_host` and `pilot_host` in the shell to the hostnames in `ingress.env`. Use the same
 `pilot_worker_user` as the allowance check and start only one worker instance.
+On an existing installation, restart the enabled services after changing the
+release, units, or environment files so running processes load the changes.
 
 ```sh
-sudo env TABEHODAI_PILOT_HOST="$pilot_host" /usr/bin/caddy validate \
+sudo env TABEHODAI_PUBLIC_HOST="$public_host" TABEHODAI_PILOT_HOST="$pilot_host" /usr/bin/caddy validate \
   --adapter caddyfile --config /etc/tabehodai-cohort/Caddyfile
 sudo systemd-analyze verify /etc/systemd/system/tabehodai-cohort-*.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tabehodai-cohort-web.service tabehodai-cohort-operator.service \
   tabehodai-cohort-ingress.service "tabehodai-cohort-worker@$pilot_worker_user.service"
 curl --fail --silent --show-error --output /dev/null \
+  -H "Host: $public_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/login
+curl --fail --silent --show-error --output /dev/null \
   -H "Host: $pilot_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/pilot/join
 curl --silent --output /dev/null --write-out '%{http_code}\n' \
-  -H "Host: $pilot_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/operator
+  -H "Host: $public_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/operator
 curl --silent --output /dev/null --write-out '%{http_code}\n' \
   http://127.0.0.1:18301/operator
 ```
 
-Expect a successful join page, public-origin 404 for `/operator`, and 401
+Expect successful sign-in and legacy join pages, public-origin 404 for `/operator`, and 401
 with an authentication challenge on the private process. Open the private
 console at `http://127.0.0.1:18301/operator` through
 `ssh -N -L 18301:127.0.0.1:18301 portal-host` and sign in as `operator`.
@@ -220,9 +232,9 @@ test to verify signup, confirmation, claim, and cleanup against fixtures.
 
 ## Connect the HTTPS edge
 
-After an approved ingress change, configure Cloudflare Tunnel to forward the
-pilot hostname to `http://127.0.0.1:18308`. Set the origin HTTP Host header to
-the value of `TABEHODAI_PILOT_HOST`. If the host uses management-plane
+After an approved ingress change, configure Cloudflare Tunnel to forward both
+hostnames to `http://127.0.0.1:18308`. Preserve the incoming HTTP Host header
+or set it to the corresponding hostname on each route. If the host uses management-plane
 Terraform, promote the tunnel and DNS changes
 through its existing release workflow.
 [Cloudflare Tunnel origin parameters](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)
@@ -245,5 +257,9 @@ After building the portal, run `node --experimental-strip-types --test test/pilo
 from `apps/portal` to test these controls with local Caddy and Next.js
 processes.
 
-Publish the Pages link only after the HTTPS public routes and private operator
-boundary pass the production smoke checks.
+Verify both HTTPS hosts and the private operator boundary before sharing new
+links. Once the canonical hostname serves the Next.js portal over public HTTPS,
+set `TABEHODAI_PORTAL_ORIGIN` in `web.env` and `worker.env` to the canonical
+origin. Set `TABEHODAI_PORTAL_LEGACY_ORIGIN` in `web.env` to the legacy origin
+and restart the web and worker services through the release workflow.
+Keep the legacy host available through the lifetime of the old links and browser receipts.

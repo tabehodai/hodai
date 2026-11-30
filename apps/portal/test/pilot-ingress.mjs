@@ -22,12 +22,15 @@ test("the rate limit and client capacity recover when a window expires", () => {
   assert.equal(consume("gamma"), 0);
 });
 
-test("Caddy and the production portal share the limit across both public actions", async (t) => {
-  const host = "pilot.example.test";
+test("Caddy serves the public site and keeps each hostname's portal actions same-origin", async (t) => {
+  const host = "tabehodai.example.test";
+  const legacyHost = `pilot.${host}`;
   const origin = `https://${host}`;
+  const legacyOrigin = `https://${legacyHost}`;
   const portal = await startPortal(t, {
     TABEHODAI_PILOT_INGRESS: "cloudflare",
     TABEHODAI_PORTAL_ORIGIN: origin,
+    TABEHODAI_PORTAL_LEGACY_ORIGIN: legacyOrigin,
     TABEHODAI_COHORT_DATABASE_URL: "postgresql://unused@127.0.0.1:1/unused",
   });
   const directory = await scratch(t);
@@ -36,12 +39,16 @@ test("Caddy and the production portal share the limit across both public actions
   const config = join(directory, "Caddyfile");
   await writeFile(config, caddyfile
     .replaceAll(":18308", `:${port}`)
-    .replace(":18300", `:${new URL(portal.origin).port}`));
+    .replace(":18300", `:${new URL(portal.origin).port}`)
+    .replace("/opt/tabehodai/apps/site", directory));
+  await writeFile(join(directory, "index.html"), '<a href="/login">Sign in</a>\n');
+  await writeFile(join(directory, "site.css"), "html { color-scheme: dark; }\n");
   const ingress = `http://127.0.0.1:${port}`;
   const log = await startProcess(t, "caddy", ["run", "--adapter", "caddyfile", "--config", config], {
     env: {
       PATH: process.env.PATH,
-      TABEHODAI_PILOT_HOST: host,
+      TABEHODAI_PUBLIC_HOST: host,
+      TABEHODAI_PILOT_HOST: legacyHost,
       XDG_DATA_HOME: directory,
       XDG_CONFIG_HOME: directory,
     },
@@ -49,10 +56,10 @@ test("Caddy and the production portal share the limit across both public actions
     ready: /serving initial configuration/,
   });
 
-  const request = (path, scheme, { method, headers, body } = {}) => new Promise((resolve, reject) => {
+  const request = (path, scheme, { hostname = host, method, headers, body } = {}) => new Promise((resolve, reject) => {
     const outgoing = send(ingress + path, {
       method,
-      headers: { Host: host, ...(scheme && { "X-Forwarded-Proto": scheme }), ...headers },
+      headers: { Host: hostname, ...(scheme && { "X-Forwarded-Proto": scheme }), ...headers },
     }, async (incoming) => {
       try {
         const chunks = [];
@@ -65,25 +72,50 @@ test("Caddy and the production portal share the limit across both public actions
     outgoing.on("error", reject);
     outgoing.end(body);
   });
-  const page = await request("/pilot/join", "https");
-  assert.equal(page.status, 200);
-  assert.match(page.headers.get("Cache-Control"), /no-store/);
+  const landing = await request("/", "https");
+  assert.equal(landing.status, 200);
+  assert.match(await landing.text(), /href="\/login">Sign in/);
+  assert.match((await request("/site.css", "https")).headers.get("Content-Type"), /^text\/css/);
+  const cohortId = "01234567-89ab-4cde-8fff-0123456789ab";
+  for (const path of ["/login", "/member", "/join", "/confirm", "/access", `/status/${cohortId}`]) {
+    const page = await request(path, "https");
+    assert.equal(page.status, 200, path);
+    assert.match(page.headers.get("Cache-Control"), /no-store/);
+    assert.equal(page.headers.get("Referrer-Policy"), "no-referrer");
+  }
+  for (const path of ["/pilot", "/pilot/join", "/pilot/confirm", "/pilot/access", `/pilot/status/${cohortId}`, `/status/${cohortId}`]) {
+    const page = await request(path, "https", { hostname: legacyHost });
+    assert.equal(page.status, 200, path);
+    assert.match(page.headers.get("Cache-Control"), /no-store/);
+    assert.equal(page.headers.get("Location"), null, "Old signed links stay on their original hostname");
+  }
 
   const marker = "fixture-only-query";
-  const redirect = await request(`/pilot/join?probe=${marker}`, "http");
-  assert.equal(redirect.status, 308);
-  assert.equal(redirect.headers.get("Location"), origin + "/pilot/join");
-  assert.match(redirect.headers.get("Cache-Control"), /no-store/);
-  for (const scheme of [null, "http", "https"]) {
-    assert.equal((await request("/operator", scheme)).status, 404);
+  for (const [hostname, scheme, path, target] of [
+    [host, "http", "/join", origin + "/join"],
+    [legacyHost, "http", "/pilot/join", legacyOrigin + "/pilot/join"],
+  ]) {
+    const redirect = await request(`${path}?probe=${marker}`, scheme, { hostname });
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get("Location"), target);
+    assert.match(redirect.headers.get("Cache-Control"), /no-store/);
   }
-  assert.equal((await request("/pilot/join", null)).status, 404);
-  assert.equal((await request("/pilot/status/private-marker", "http")).status, 404);
+  for (const hostname of [host, legacyHost, "unknown.example.test"]) {
+    for (const scheme of [null, "http", "https"]) {
+      assert.equal((await request("/operator", scheme, { hostname })).status, 404);
+    }
+  }
+  assert.equal((await request("/join", null)).status, 404);
+  assert.equal((await request("/pilot/join", "https")).status, 404);
+  assert.equal((await request("/pilot/status/private-marker", "http", { hostname: legacyHost })).status, 404);
+  assert.equal((await request("/status/private-marker", "https")).status, 404);
+  assert.equal((await request("/api/pilot", "https")).status, 404);
 
-  const action = (path, client, scheme = "https", extra = {}) => request(path, scheme, {
+  const action = (path, client, scheme = "https", extra = {}, hostname = host) => request(path, scheme, {
+    hostname,
     method: "POST",
     headers: {
-      Origin: origin,
+      Origin: `https://${hostname}`,
       "Content-Type": "application/json",
       ...(client && { "CF-Connecting-IP": client }),
       ...extra,
@@ -96,6 +128,20 @@ test("Caddy and the production portal share the limit across both public actions
   assert.equal(plaintext.headers.get("Location"), null);
   assert.equal((await action("/api/pilot", null, "https", { "X-Forwarded-For": "192.0.2.1" })).status, 403);
   assert.equal((await action("/api/pilot", ["192.0.2.1", "192.0.2.2"])).status, 403);
+  for (const path of ["/api/pilot", "/api/member"]) {
+    assert.equal((await action(path, "192.0.2.1", "https", { Origin: legacyOrigin }, host)).status, 403);
+    assert.equal((await action(path, "192.0.2.1", "https", { Origin: origin, "X-Forwarded-Host": host }, legacyHost)).status, 403);
+    const unknownHostAction = await action(path, "192.0.2.1", "https", {}, "unknown.example.test");
+    assert.equal(unknownHostAction.status, 404);
+    assert.equal(unknownHostAction.headers.get("Location"), null);
+  }
+  const legacyAction = await action("/api/pilot", "192.0.2.1", "https", {}, legacyHost);
+  assert.equal(legacyAction.status, 200);
+  const cookie = legacyAction.headers.get("Set-Cookie");
+  assert.match(cookie, /^__Host-tabehodai-pilot-organizer=/);
+  assert.match(cookie, /; Secure/i);
+  assert.doesNotMatch(cookie, /; Domain=/i);
+  assert.equal((await action("/api/member", "192.0.2.1", "https", {}, legacyHost)).status, 400);
 
   for (let index = 0; index < 15; index++) {
     const pilot = await action("/api/pilot", "2001:db8::1");

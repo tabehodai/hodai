@@ -117,7 +117,7 @@ async function managedGateway(proxy, directory) {
 
 function mailLink(smtp, recipient, origin, kind) {
   const fragmentName = kind === "access" ? "claim" : kind;
-  const prefix = `${origin}/pilot/${kind}#${fragmentName}=`;
+  const prefix = `${origin}/${kind}#${fragmentName}=`;
   const links = smtp.messages.filter((mail) => mail.recipient === recipient).flatMap(({ text }) => {
     const separator = text.indexOf("\r\n\r\n");
     const header = text.slice(0, separator);
@@ -134,6 +134,12 @@ function mailLink(smtp, recipient, origin, kind) {
 
 function fragment(url) {
   return new URLSearchParams(new URL(url).hash.slice(1)).values().next().value;
+}
+
+function legacyLink(url) {
+  const legacy = new URL(url);
+  legacy.pathname = "/pilot" + legacy.pathname;
+  return legacy.href;
 }
 
 async function fillJoin(page, invite, email) {
@@ -213,17 +219,18 @@ test("friend cohort opens after mail confirmation, becomes usable, and expires",
   });
   assert.equal(blockedOrigin.status, 403);
   const organizer = await open();
-  await organizer.goto(portal.origin + "/pilot");
+  await organizer.goto(portal.origin + "/login");
   await organizer.getByLabel("Organizer ID").fill(ORGANIZER);
   await organizer.getByLabel("Password", { exact: true }).fill(password);
   await clickAndReceive(organizer, "Sign in");
+  assert.equal(new URL(organizer.url()).pathname, "/login");
   await organizer.getByLabel("Model").selectOption(MODEL);
   await organizer.getByLabel("Duration").selectOption(String(DURATION));
   await organizer.getByLabel("Seats").fill("2");
   assert.equal(await organizer.getByLabel("Concurrent requests").inputValue(), "2");
   const created = await clickAndReceive(organizer, "Create cohort", 201);
   const invite = await organizer.getByLabel("Signup link", { exact: true }).inputValue();
-  assert.equal(new URL(invite).pathname, "/pilot/join");
+  assert.equal(new URL(invite).pathname, "/join");
   assert.ok(fragment(invite), "The signup token is in the fragment");
   const { rows: [cohort] } = await administrator.query(`SELECT * FROM tabehodai_cohort.cohorts`);
   assert.ok(cohort, "The portal created a persisted cohort");
@@ -246,7 +253,11 @@ test("friend cohort opens after mail confirmation, becomes usable, and expires",
   assert.match(created.headers()["cache-control"], /no-store/);
 
   const [alpha, duplicate, beta] = await Promise.all([open(), open(), open()]);
-  await Promise.all([fillJoin(alpha, invite, ALPHA), fillJoin(duplicate, invite, ALPHA.toUpperCase()), fillJoin(beta, invite, BETA)]);
+  await Promise.all([
+    fillJoin(alpha, invite, ALPHA),
+    fillJoin(duplicate, legacyLink(invite), ALPHA.toUpperCase()),
+    fillJoin(beta, invite, BETA),
+  ]);
   await Promise.all([clickAndReceive(alpha, "Join pilot"), clickAndReceive(duplicate, "Join pilot"), clickAndReceive(beta, "Join pilot")]);
   await beta.getByRole("heading", { name: "Check your email to confirm" }).waitFor();
   const signup = (await administrator.query("SELECT email, confirmed_at FROM tabehodai_cohort.members ORDER BY email")).rows;
@@ -263,12 +274,12 @@ test("friend cohort opens after mail confirmation, becomes usable, and expires",
   assert.equal((await state()).state, "open", "Opening the email link requires an explicit confirmation action");
   await clickAndReceive(alpha, "Confirm email");
   assert.equal(await jobCount("activate"), 0, "The first confirmation cannot start the two-seat cohort");
-  await duplicate.goto(confirmationLinks[1]);
+  await duplicate.goto(legacyLink(confirmationLinks[1]));
   await Promise.all([clickAndReceive(beta, "Confirm email"), clickAndReceive(duplicate, "Confirm email")]);
   assert.equal(await jobCount("activate"), 1, "Racing final confirmations create one activation job");
   assert.equal((await state()).state, "queued");
 
-  const memberStatus = portal.origin + "/pilot/status/" + cohort.id;
+  const memberStatus = portal.origin + "/status/" + cohort.id;
   const outsider = await open();
   const [inviteView] = await Promise.all([
     outsider.waitForResponse((response) => response.url().endsWith("/api/pilot")
@@ -321,7 +332,7 @@ test("friend cohort opens after mail confirmation, becomes usable, and expires",
   const claimAlpha = mailLink(smtp, ALPHA, portal.origin, "access");
   const claimBeta = mailLink(smtp, BETA, portal.origin, "access");
   assert.ok(fragment(claimAlpha) !== fragment(claimBeta), "Each member receives a different claim");
-  await beta.goto(memberStatus);
+  await beta.goto(legacyLink(memberStatus));
   await beta.getByRole("heading", { name: "Access is ready" }).waitFor();
   await outsider.goto(invite);
   await outsider.getByText("This cohort is closed to new signups.").waitFor();
@@ -334,7 +345,7 @@ test("friend cohort opens after mail confirmation, becomes usable, and expires",
   assert.ok(key.startsWith("sk-"), "The member obtained a serving credential");
   assert.equal(new URL(alpha.url()).hash, "", "The claim fragment is removed from the browser address");
   assert.equal(await alpha.getByLabel("OpenAI base URL").inputValue(), proxy.origin + "/v1");
-  await duplicate.goto(claimAlpha);
+  await duplicate.goto(legacyLink(claimAlpha));
   const replay = await clickAndReceive(duplicate, "Reveal API key", null);
   assert.ok(!replay.ok(), "The same private claim cannot disclose a key twice");
   const models = await proxy.api("/v1/models", key);

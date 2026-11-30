@@ -16,60 +16,98 @@
 	}
 }
 
-http://{$TABEHODAI_PILOT_HOST:pilot.example.org}:18308 {
-	bind 127.0.0.1
-
-	@http_pages {
-		method GET HEAD
-		header X-Forwarded-Proto http
-		path_regexp ^/(pilot(/(join|confirm|access|status/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))?)?$
-	}
-	handle @http_pages {
+(https_pages) {
+	@http header X-Forwarded-Proto http
+	handle @http {
 		header Cache-Control "private, no-store"
-		redir https://{$TABEHODAI_PILOT_HOST:pilot.example.org}{http.request.uri.path} 308
+		redir https://{args[0]}{http.request.uri.path} 308
 	}
 
 	@https header X-Forwarded-Proto https
 	handle @https {
-		@assets {
-			method GET HEAD
-			path /_next/static/*
-		}
-		handle @assets {
-			import pilot_web
-		}
-
-		@pages {
-			method GET HEAD
-			path / /pilot /pilot/join /pilot/confirm /pilot/access /pilot/status/*
-		}
-		handle @pages {
-			header >Cache-Control "private, no-store"
-			import pilot_web
-		}
-
-		@actions {
-			method POST
-			path /api/member /api/pilot
-		}
-		handle @actions {
-			request_body {
-				max_size 16384
-			}
-			header >Cache-Control "private, no-store"
-			import pilot_web
-		}
-
-		handle {
-			header Cache-Control "private, no-store"
-			respond 404
-		}
+		import {args[1]}
 	}
 
 	handle {
 		header Cache-Control "private, no-store"
 		respond 404
 	}
+}
+
+(app_pages) {
+	header >Cache-Control "private, no-store"
+	import pilot_web
+}
+
+(landing_pages) {
+	header Cache-Control "no-cache"
+	root * /opt/tabehodai/apps/site
+	file_server
+}
+
+(app_assets_and_actions) {
+	@assets {
+		method GET HEAD
+		header X-Forwarded-Proto https
+		path /_next/static/*
+	}
+	handle @assets {
+		import pilot_web
+	}
+
+	@actions {
+		method POST
+		header X-Forwarded-Proto https
+		path /api/member /api/pilot
+	}
+	handle @actions {
+		request_body {
+			max_size 16384
+		}
+		header >Cache-Control "private, no-store"
+		import pilot_web
+	}
+
+	handle {
+		header Cache-Control "private, no-store"
+		respond 404
+	}
+}
+
+http://{$TABEHODAI_PUBLIC_HOST:tabehod.ai}:18308 {
+	bind 127.0.0.1
+
+	@landing {
+		method GET HEAD
+		path / /site.css
+	}
+	handle @landing {
+		import https_pages {$TABEHODAI_PUBLIC_HOST:tabehod.ai} landing_pages
+	}
+
+	@pages {
+		method GET HEAD
+		path_regexp ^/(login|member|join|confirm|access|status/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$
+	}
+	handle @pages {
+		import https_pages {$TABEHODAI_PUBLIC_HOST:tabehod.ai} app_pages
+	}
+
+	import app_assets_and_actions
+}
+
+http://{$TABEHODAI_PILOT_HOST:pilot.tabehod.ai}:18308 {
+	bind 127.0.0.1
+
+	@pages {
+		method GET HEAD
+		path_regexp ^/(login|member|(pilot/)?(join|confirm|access|status/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|pilot)?$
+	}
+	handle @pages {
+		import https_pages {$TABEHODAI_PILOT_HOST:pilot.tabehod.ai} app_pages
+	}
+
+	import app_assets_and_actions
 }
 
 http://:18308 {

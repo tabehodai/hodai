@@ -1,0 +1,267 @@
+:root {
+    color-scheme: dark;
+    --canvas: #121313;
+    --panel: #191b1a;
+    --text: #f3f1e7;
+    --muted: #acafa6;
+    --accent: #d6f58c;
+    --accent-text: #1a2115;
+    --border: #383c34;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    min-block-size: 100vh;
+    margin: 0;
+    background: var(--canvas);
+    color: var(--text);
+    font-family: system-ui, sans-serif;
+}
+
+.frame {
+    inline-size: min(74rem, calc(100% - clamp(2rem, 10vw, 8rem)));
+    margin-inline: auto;
+}
+
+.site-header {
+    display: flex;
+    align-items: center;
+    min-block-size: 5rem;
+    border-block-end: 1px solid var(--border);
+}
+
+.wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 1.15rem;
+    font-weight: 750;
+    letter-spacing: -0.04em;
+}
+
+.brand-mark {
+    display: grid;
+    place-items: center;
+    inline-size: 0.85rem;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: var(--accent);
+}
+
+.brand-mark::after {
+    inline-size: 38%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: var(--accent-text);
+    content: "";
+}
+
+.hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+    align-items: center;
+    gap: clamp(1.75rem, 5vw, 5rem);
+    padding-block: clamp(3.5rem, 9vh, 7rem);
+}
+
+h1 {
+    margin: 0;
+    font-family: Georgia, serif;
+    font-size: clamp(3rem, 7vw, 6.3rem);
+    font-weight: 400;
+    letter-spacing: -0.055em;
+    line-height: 0.99;
+}
+
+h1 em {
+    display: block;
+    color: var(--accent);
+    font-weight: inherit;
+}
+
+.hero-copy p {
+    max-inline-size: 33ch;
+    margin: 1.75rem 0 2rem;
+    color: var(--muted);
+    font-size: clamp(1rem, 1.5vw, 1.2rem);
+    line-height: 1.65;
+}
+
+.sign-in {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.25rem;
+    min-block-size: 3rem;
+    padding: 0.7rem 1.1rem;
+    border: 1px solid transparent;
+    border-radius: 0.5rem;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-weight: 700;
+    text-decoration: none;
+}
+
+.sign-in:hover {
+    background: #e8ffaf;
+}
+
+a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+}
+
+.diagram {
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    place-items: center;
+    inline-size: 100%;
+    aspect-ratio: 1;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 1.4rem;
+    background: radial-gradient(circle, #273123, var(--panel) 73%);
+}
+
+.diagram::before {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    background: radial-gradient(circle, #5e6a53 1px, transparent 1.2px)
+        center / 1.125rem 1.125rem;
+    opacity: 0.42;
+    content: "";
+}
+
+.diagram-orbit {
+    position: absolute;
+    z-index: -1;
+    inset: 10%;
+    border: 1px solid #414e39;
+    border-radius: 50%;
+}
+
+.diagram-orbit::after {
+    position: absolute;
+    inset: 12%;
+    border: 1px solid #495741;
+    border-radius: inherit;
+    content: "";
+}
+
+.diagram-wires {
+    position: absolute;
+    z-index: -1;
+    inset: 10%;
+    background:
+        linear-gradient(90deg, #46553b, #9aaf66, #46553b) center / 100% 1px no-repeat,
+        linear-gradient(#46553b, #9aaf66, #46553b) center / 1px 100% no-repeat;
+}
+
+.diagram-node {
+    position: absolute;
+    inset-block-start: var(--y, 50%);
+    inset-inline-start: var(--x, 50%);
+    inline-size: clamp(0.55rem, 1.3vw, 0.9rem);
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%);
+    border: 1px solid #aaba83;
+    border-radius: 50%;
+    background: #3b4a31;
+    box-shadow: 0 0 0 0.25rem #20261c;
+}
+
+.diagram-node.top { --y: 0%; }
+.diagram-node.right { --x: 100%; }
+.diagram-node.bottom { --y: 100%; }
+.diagram-node.left { --x: 0%; }
+
+.diagram-chip {
+    position: relative;
+    display: grid;
+    place-items: center;
+    inline-size: 35%;
+    aspect-ratio: 1;
+    border: 1px solid #91a16d;
+    border-radius: 16%;
+    background: linear-gradient(145deg, #353f2d, #22291e 75%);
+    box-shadow:
+        0 1rem 2.2rem #121913a6,
+        0 0 2.4rem #d6f58c29;
+}
+
+.diagram-chip::before {
+    position: absolute;
+    inset: 12%;
+    border: 1px solid #5b6c4f;
+    border-radius: inherit;
+    content: "";
+}
+
+.diagram-chip .brand-mark {
+    inline-size: 29%;
+    box-shadow: 0 0 1.5rem #d6f58c3d;
+}
+
+.site-footer {
+    display: flex;
+    align-items: center;
+    min-block-size: 4.5rem;
+    border-block-start: 1px solid var(--border);
+}
+
+.site-footer a {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.75rem;
+    color: var(--muted);
+    font-size: 0.9rem;
+    text-underline-offset: 0.2em;
+}
+
+.site-footer a:hover {
+    color: var(--text);
+}
+
+@media (max-width: 47.5rem) {
+    .site-header {
+        min-block-size: 4rem;
+    }
+
+    .hero {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 2.75rem;
+        padding-block: 3rem;
+    }
+
+    .diagram {
+        inline-size: min(100%, 29rem);
+        aspect-ratio: 6 / 5;
+    }
+
+    .diagram-orbit,
+    .diagram-wires {
+        inset: auto;
+        inline-size: 66.67%;
+        aspect-ratio: 1;
+    }
+
+    .diagram-chip {
+        inline-size: 29%;
+    }
+}
+
+@media (forced-colors: active) {
+    .sign-in {
+        border-color: LinkText;
+    }
+
+    a:focus-visible {
+        outline-color: Highlight;
+    }
+}

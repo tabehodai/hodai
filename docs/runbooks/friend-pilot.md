@@ -4,13 +4,13 @@ An organizer creates a short inference cohort and shares its signup link. A seat
 
 ## Prepare the pilot
 
-Use the host setup for the database, portal, worker, and HTTPS ingress. The organizer uses the member portal at `/pilot`. The private operator console continues to show the existing gateway roster. Follow the [cohort pilot host setup](../../infra/cohort-pilot/README.md).
+Use the host setup for the database, portal, worker, and HTTPS ingress. The organizer signs in at `https://tabehod.ai/login`. The private operator console shows the existing gateway roster. Follow the [cohort pilot host setup](../../infra/cohort-pilot/README.md).
 
 Configure one offer for the dedicated `swift-flash-next-cohort` route. Allow up to four seats, with one concurrent request per seat. Choose durations that fit the approved runner allowance after startup and cleanup time. Reserve the billable capacity before enabling the worker's launch setting. Give the worker its scoped runner and gateway credentials and configure the approved SMTP sender. See the [cohort database setup](../../control/cohorts/README.md) and [worker setup](../../control/worker/README.md).
 
 ## Run a cohort
 
-1. Sign in at `/pilot`, choose the duration and seat count, and create the cohort. Copy the signup link and share it with the intended group.
+1. Choose **Sign in** on the homepage, choose the duration and seat count, and create the cohort. Copy the signup link and share it with the intended group.
 2. Members enter their own email addresses. Each member opens the confirmation email and selects **Confirm email**. Refresh the cohort status to see the confirmed seat count.
 3. Once the last seat is confirmed, wait for **Ready**. The worker verifies the assigned model with a temporary gateway key and revokes it before issuing member keys. The ready email contains a private claim link for one member.
 4. Members open their claim links and select **Reveal API key**. Save the key in the client's secret store before closing the page. Use the displayed model and OpenAI base URL.

@@ -50,15 +50,15 @@ export function MemberPortal() {
 
   if (!report) {
     return (
-      <>
+      <div className="narrow-view">
         <div className="intro">
-          <h1>Pilot access</h1>
-          <p>Check your usage, key limits and model availability.</p>
+          <h1>Existing key portal</h1>
+          <p>Check your usage, request limits and model availability.</p>
         </div>
         <section className="panel login">
           <form action="/api/member" method="post" onSubmit={readUsage} aria-busy={loading}>
             <label htmlFor="pilot-key">Pilot inference key</label>
-            <p id="key-hint" className="small">Enter the key you received from your cohort operator.</p>
+            <p id="key-hint" className="small">Enter the key your operator issued for <code>swift-flash-next</code>.</p>
             <div className="form-row">
               <input ref={field} id="pilot-key" type="password" required maxLength={259}
                 autoComplete="off" spellCheck={false} aria-describedby="key-hint" />
@@ -67,7 +67,7 @@ export function MemberPortal() {
             {error && <p className="error" role="alert">{error}</p>}
           </form>
         </section>
-      </>
+      </div>
     );
   }
 

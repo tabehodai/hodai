@@ -37,7 +37,8 @@ These settings apply at runtime.
 | `TABEHODAI_ROLE` | `member` (default) | `operator` |
 | `TABEHODAI_DATABASE_URL` | Connect as `tabehodai_portal_member` | Connect as `tabehodai_portal_operator` |
 | `TABEHODAI_DISCOVERY_ORIGIN` | Private GPU runner origin | Same private origin |
-| `TABEHODAI_PORTAL_ORIGIN` | Exact browser origin, such as `https://portal.example.org` | Unset |
+| `TABEHODAI_PORTAL_ORIGIN` | Canonical browser origin, such as `https://tabehod.ai` | Unset |
+| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional second HTTPS origin behind the Cloudflare ingress, including for existing links and browser receipts | Unset |
 | `TABEHODAI_GATEWAY_ORIGIN` | Private gateway origin, such as `http://127.0.0.1:19440` | Unset |
 | `TABEHODAI_API_ORIGIN` | Public API origin, such as `https://api.example.org` | Unset |
 | `TABEHODAI_OPERATOR_PASSWORD_SHA256` | Unset | Lowercase hex SHA-256 of a unique random password |
@@ -152,7 +153,7 @@ and sends no inference requests.
 
 ## Enable cohort signup
 
-The member process serves the organizer workspace at `/pilot` when its
+The member process serves the organizer workspace at `/login` when its
 `TABEHODAI_COHORT_DATABASE_URL` is set. Use the `tabehodai_cohort_web` login for
 that connection. Keep the existing read-only member and operator database
 connections separate. Build the portal from a checkout that also contains
@@ -166,7 +167,8 @@ Set these variables on the member process.
 | `TABEHODAI_PILOT_ORGANIZERS` | JSON object mapping each organizer ID to the lowercase hex SHA-256 digest of a unique random password |
 | `TABEHODAI_PILOT_SESSION_KEY` | 32 random bytes encoded as 64 lowercase hexadecimal characters |
 | `TABEHODAI_PILOT_CREDENTIAL_KEY` | Separate 32-byte key encoded as lowercase hex that also configures the cohort worker |
-| `TABEHODAI_PORTAL_ORIGIN` | Exact browser origin over HTTPS. HTTP is supported on loopback for local testing. |
+| `TABEHODAI_PORTAL_ORIGIN` | Canonical browser origin over HTTPS. HTTP is supported on loopback for local testing. |
+| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional second exact HTTPS origin, such as `https://pilot.tabehod.ai` for existing links. Set this only alongside the Cloudflare Tunnel and its Caddy allowlist. |
 | `TABEHODAI_API_ORIGIN` | Public OpenAI-compatible API origin. The portal adds `/v1`. |
 
 Use at least 128 bits of randomness for each organizer password. Organizer IDs
@@ -177,11 +179,11 @@ digest ends their existing sessions. Keep the session key stable while
 invitations are open. Changing it invalidates existing organizer sessions and
 signup links.
 
-Disable proxy caching for `/pilot` and its subpaths, and for `POST /api/pilot`.
-Apply rate and body limits to that POST endpoint. It expects same-origin JSON
-with a maximum 1 KiB body. Exclude request bodies, cookies, and authorization
-headers from request logs and tracing. The public site can use a separate HTTPS
-origin to link to `/pilot`. The operator console remains on its private
+Disable proxy caching for `/login`, `/member`, `/join`, `/confirm`, `/access`,
+`/status/<cohort-id>`, legacy `/pilot` paths, and the two POST paths. Apply rate
+and body limits to the POST endpoints. They accept JSON from the exact origin
+serving the page. Exclude request bodies, cookies, and authorization headers
+from request logs and tracing. Keep the operator console on its private
 listener.
 
 An organizer selects an available model and duration and chooses the number of
@@ -195,3 +197,5 @@ is ready, each member receives a separate link by email. They select
 **Reveal API key** to see the OpenAI base URL, model, and their one-time key.
 They should save the key before leaving the page. Both email links work on a
 different device from the signup browser.
+Existing signed links still open on their original hostname. Keep that
+hostname available while browser receipts and old signed links are in use.

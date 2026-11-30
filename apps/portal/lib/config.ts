@@ -32,3 +32,15 @@ export function origin(value: string | undefined): string {
   }
   return url.origin;
 }
+
+export function matchesPortalOrigin(request: Request, canonicalOrigin: string) {
+  const browserOrigin = request.headers.get("origin");
+  if (process.env.TABEHODAI_PILOT_INGRESS !== "cloudflare") return browserOrigin === canonicalOrigin;
+
+  // Caddy accepts only the configured public hosts and forwards their original Host.
+  const host = request.headers.get("host");
+  if (!host || request.headers.get("x-forwarded-proto") !== "https") return false;
+  const routedOrigin = `https://${host.toLowerCase()}`;
+  return browserOrigin === routedOrigin &&
+    (routedOrigin === canonicalOrigin || routedOrigin === process.env.TABEHODAI_PORTAL_LEGACY_ORIGIN);
+}

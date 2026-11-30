@@ -259,7 +259,7 @@ export function createWorker({ store, runner, gateway, mail, sealCredential, con
       return "released";
     }
 
-    const path = confirmation ? "/pilot/confirm#confirm=" : "/pilot/access#claim=";
+    const path = confirmation ? "/confirm#confirm=" : "/access#claim=";
     const link = config.portalOrigin + path + encodeURIComponent(token);
     const subject = confirmation ? "Confirm your tabehodai pilot seat" : "Your tabehodai pilot is ready";
     const text = confirmation

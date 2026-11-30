@@ -28,9 +28,9 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   }
 
   return (
-    <>
-      <Intro title="Organize a pilot">Sign in to create a cohort or check its status.</Intro>
-      <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={signIn}>
+    <div className="narrow-view">
+      <Intro title="Sign in">Create a pilot cohort or check its status.</Intro>
+      <form method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={signIn} aria-busy={saving}>
         <div className="pilot-field">
           <label htmlFor="organizer-id">Organizer ID</label>
           <input id="organizer-id" name="ownerId" autoComplete="username" maxLength={64} required />
@@ -44,7 +44,7 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
           {error && <p className="error" role="alert">{error}</p>}
         </div>
       </form>
-    </>
+    </div>
   );
 }
 
@@ -89,7 +89,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
   const maxSeats = Math.min(offering.maxMembers, offering.maxConcurrency);
 
   return (
-    <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create}
+    <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create} aria-busy={saving}
         onChange={() => { requestId.current = null; }}>
       <div className="pilot-field">
         <label htmlFor="pilot-model">Model</label>
@@ -99,10 +99,10 @@ function CohortForm({ ownerId, offerings, onCreate }: {
       </div>
       <div className="pilot-field" key={offering.model + "-duration"}>
         <label htmlFor="pilot-duration">Duration</label>
-        <select id="pilot-duration" name="duration">
+        <select id="pilot-duration" name="duration" aria-describedby="pilot-duration-help">
           {offering.durationOptionsSeconds.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
         </select>
-        <p className="small">Time starts when access is ready.</p>
+        <p className="small" id="pilot-duration-help">Time starts when access is ready.</p>
       </div>
       <div className="pilot-fields-pair" key={offering.model + "-limits"}>
         <div className="pilot-field">
@@ -207,12 +207,12 @@ export function OrganizerPortal() {
 
   if (organizer === undefined) {
     return (
-      <>
-        <Intro title="Organize a pilot" />
+      <div className="narrow-view">
+        <Intro title="Sign in" />
         {error
-          ? <><p className="error" role="alert">{error}</p><button className="secondary" onClick={load} disabled={refreshing}>Try again</button></>
+          ? <section className="panel pilot-card"><p className="error" role="alert">{error}</p><button className="secondary" onClick={load} disabled={refreshing}>Try again</button></section>
           : <p role="status">Loading organizer access…</p>}
-      </>
+      </div>
     );
   }
   if (organizer === null) return <OrganizerLogin onSignIn={load} />;
