@@ -66,12 +66,7 @@ pre code { font-size: inherit; }
   letter-spacing: -.045em;
   text-decoration: none;
 }
-.brand::before {
-  content: "";
-  flex: 0 0 .55rem;
-  height: .55rem;
-  background: var(--accent);
-}
+.brand-icon { display: block; object-fit: contain; }
 .brand-name { color: var(--muted); font-size: .8rem; }
 .masthead-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; }
 .masthead-actions a {

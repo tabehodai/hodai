@@ -6,6 +6,7 @@ import "./styles.css";
 export const metadata: Metadata = {
   title: "tabehodai pilot",
   description: "Inference access for the tabehodai pilot.",
+  icons: { icon: { url: "/tabehodai.svg", type: "image/svg+xml", sizes: "any" } },
   robots: { index: false, follow: false },
 };
 
