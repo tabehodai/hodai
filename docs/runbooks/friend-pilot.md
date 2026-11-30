@@ -14,13 +14,48 @@ Create an organizer account at `https://tabehod.ai/login`, choose the planned du
 
 ## Try Stripe Checkout in a sandbox
 
-The operator can enable Stripe test checkout for particular durations. Apply
-`control/cohorts/install.sql` and add a row per supported duration to
-`tabehodai_cohort.stripe_test_prices`. Set its currency to `usd`, `eur`, or
-`gbp` and its per-seat amount in cents or pence. Use at least 50 minor units
-and set an offer signup window of at least one hour. Members can start a new
-test checkout until 32 minutes before signups close. Each new cohort keeps the
-price that was offered when it was created.
+Apply `control/cohorts/install.sql`. For each supported model and duration,
+record a dated Runpod estimate in `tabehodai_cohort.stripe_test_runpod_quotes`.
+Use the pre-deployment rate for the intended GPU model, count, tier, and region
+to estimate the total bill. Include access time, billable startup and teardown,
+and any applicable storage charges. Record the source and rate assumptions in
+a reference suitable for organizers to see, and set a time for the quote to
+expire. This is an estimate for checkout testing. The portal uses the saved
+quote and makes no Runpod calls. [Runpod Pod pricing](https://docs.runpod.io/pods/pricing)
+
+Set the markup and Stripe card fee assumptions explicitly. The two rates are
+integer basis points, with 100 basis points equal to 1%. The fixed Stripe fee
+is in USD cents and the Runpod total is in millionths of one USD. With your
+values supplied as psql variables, replace the quote in one transaction.
+
+```sql
+BEGIN;
+DELETE FROM tabehodai_cohort.stripe_test_runpod_quotes
+WHERE model = :'model' AND duration_seconds = :'duration_seconds';
+INSERT INTO tabehodai_cohort.stripe_test_runpod_quotes
+  (model, duration_seconds, gpu_model, gpu_count, startup_seconds, teardown_seconds,
+   runpod_total_micros, source, quoted_at, expires_at, markup_bps, stripe_fee_bps,
+   stripe_fee_fixed_minor)
+VALUES
+  (:'model', :'duration_seconds', :'gpu_model', :'gpu_count', :'startup_seconds',
+   :'teardown_seconds', :'runpod_total_micros', :'source', :'quoted_at',
+   :'expires_at', :'markup_bps', :'stripe_fee_bps', :'stripe_fee_fixed_minor');
+COMMIT;
+```
+
+The preview assumes all selected seats pay. It adds the markup to the Runpod
+total, divides by the selected seat count, and rounds the result up to a cent.
+It then finds the smallest whole-cent charge that covers that share after one
+Stripe fee. The percentage fee is calculated on the charge and rounded to the
+nearest cent, with half cents rounded up. The fixed fee applies once per
+successful test payment. Quotes outside the supported USD charge range of
+50 to 99,999,999 cents are unavailable for that seat count.
+[Stripe fee rounding](https://stripe.com/legal/pricing-policy)
+
+Set an offer signup window of at least one hour. Friends can start a new test
+checkout until 32 minutes before signups close. An existing cohort keeps the
+price it accepted when it was created, including earlier fixed EUR and GBP
+prices. New cohorts use USD without currency conversion.
 
 In a Stripe sandbox, set a test API key with Checkout Session write access as
 `TABEHODAI_STRIPE_TEST_SECRET_KEY` in the portal's secret configuration. Add a
@@ -34,8 +69,9 @@ until the deployment supplies both sandbox secrets. Use Stripe's default
 hosted Checkout domain and enable cards in the sandbox.
 [Stripe webhook setup](https://docs.stripe.com/events/set-up-events)
 
-1. Create a cohort and select **Stripe test checkout** under **Seat payment**.
-2. Open the signup link in a member browser and enter a test email address.
+1. Select **Stripe test checkout** under **Seat payment**. Review the total per
+   seat for your selected duration and number of seats, then create the cohort.
+2. Open the signup link in a different browser and enter a test email address.
    Open Stripe test checkout from the signup status and use a Stripe test card.
 3. Return to signup status in the same browser and refresh until **Test payment
    recorded** appears. Check the same count in the organizer dashboard.

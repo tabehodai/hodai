@@ -50,6 +50,7 @@ function setup() {
   return query(null, `
     TRUNCATE tabehodai_cohort.stripe_test_checkouts, tabehodai_cohort.stripe_test_cohorts,
              tabehodai_cohort.stripe_test_prices,
+             tabehodai_cohort.stripe_test_runpod_quotes,
              tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
@@ -57,6 +58,15 @@ function setup() {
                                        max_concurrency, join_window_seconds)
     VALUES (${literal(model)}, ARRAY[60, 3600], 4, 4, 86400);
   `);
+}
+
+async function quoteRunpod() {
+  await query(null, `INSERT INTO tabehodai_cohort.stripe_test_runpod_quotes
+    (model, duration_seconds, gpu_model, gpu_count, startup_seconds, teardown_seconds, runpod_total_micros,
+     source, quoted_at, expires_at, markup_bps, stripe_fee_bps, stripe_fee_fixed_minor)
+    VALUES (${literal(model)}, 3600, 'Fixture GPU', 2, 300, 120, 5000000, 'Fixture quote',
+            now() - interval '1 hour', now() + interval '1 hour', 1000, 250, 30)`);
+  return (await web("stripe_test_quotes"))[3600];
 }
 
 async function create({ seats = 2, duration = 60 } = {}) {
@@ -177,7 +187,7 @@ test("unfunded recruitment records interest without mail or runner capacity", as
   await rejects(web("create_recruiting_cohort", owner, ...terms), "TH409");
   await rejects(query("web", "UPDATE tabehodai_cohort.cohorts SET funding_approved = true"), "42501");
   await rejects(query("web", `SELECT tabehodai_cohort.insert_cohort(
-    '${organizer}', '${cohort.id}', '${model}', 3600, 2, 2, '${cohort.invitation}', true, false)`), "42501");
+    '${organizer}', '${cohort.id}', '${model}', 3600, 2, 2, '${cohort.invitation}', true, false, NULL)`), "42501");
   assert.equal(await web("cohort_status", owner, cohort.id), null);
 
   const alpha = address("alpha@example.test");
@@ -210,18 +220,69 @@ test("unfunded recruitment records interest without mail or runner capacity", as
   assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
 });
 
+test("Stripe test quotes split marked-up Runpod cost, gross up each fee and freeze accepted terms", async () => {
+  await setup();
+  await query(null, "INSERT INTO tabehodai_cohort.stripe_test_prices VALUES (3600, 'gbp', 420)");
+  assert.deepEqual(await web("stripe_test_quotes"), {});
+  const legacy = { id: randomUUID(), invitation: hash(randomUUID()) };
+  await web("create_recruiting_cohort", owner, legacy.id, model, 3600, 1, 1, legacy.invitation);
+  await query(null, `INSERT INTO tabehodai_cohort.stripe_test_cohorts (cohort_id, currency, amount_minor)
+    VALUES ('${legacy.id}', 'gbp', 420)`);
+  const oldFriend = address("old@example.test");
+  await join(legacy, oldFriend);
+  const oldSession = await web("reserve_stripe_test_checkout", oldFriend.receipt, "https://tabehod.ai/status/legacy");
+  assert.equal(oldSession.amountMinor, 420);
+  assert.equal(oldSession.currency, "gbp");
+
+  const quotes = await quoteRunpod();
+  assert.deepEqual(Object.values(quotes).map(({ amountMinor, stripeFeeMinor }) => [amountMinor, stripeFeeMinor]),
+    [[595, 45], [313, 38], [219, 35], [172, 34]]);
+  assert.notEqual(quotes[1].id, quotes[2].id);
+  assert.equal(quotes[2].billableSeconds, 4020);
+  await rejects(query("web", "UPDATE tabehodai_cohort.stripe_test_runpod_quotes SET markup_bps = 0"), "42501");
+  await rejects(worker("stripe_test_quotes"), "42501");
+
+  const createPaid = (id, invite, quoteId) =>
+    web("create_stripe_test_cohort", owner, id, model, 3600, 2, 2, invite, quoteId);
+  const id = randomUUID();
+  const invite = hash(randomUUID());
+  await rejects(createPaid(id, invite, null), "TH412");
+  await rejects(createPaid(id, invite, quotes[1].id), "TH412");
+  const created = await createPaid(id, invite, quotes[2].id);
+  assert.deepEqual(created.testQuote, quotes[2]);
+  assert.equal(created.testCheckout.amountMinor, 313);
+  assert.equal((await web("invite_status", invite)).testQuote, undefined);
+  await rejects(createPaid(id, invite, quotes[1].id), "TH409");
+
+  // A fee of 15.5 cents rounds up, so 620 gross would net 574 rather than 575.
+  await query(null, `UPDATE tabehodai_cohort.stripe_test_runpod_quotes
+    SET runpod_total_micros = 5750000, markup_bps = 0, source = 'Refreshed fixture quote'`);
+  const refreshed = (await web("stripe_test_quotes"))[3600];
+  assert.equal(refreshed[1].amountMinor, 621);
+  assert.equal(refreshed[1].stripeFeeMinor, 46);
+  await rejects(createPaid(randomUUID(), hash(randomUUID()), quotes[2].id), "TH412");
+  await query(null, "UPDATE tabehodai_cohort.stripe_test_runpod_quotes SET expires_at = clock_timestamp()");
+  assert.deepEqual(await web("stripe_test_quotes"), {});
+  await rejects(createPaid(randomUUID(), hash(randomUUID()), refreshed[2].id), "TH412");
+  assert.deepEqual(await createPaid(id, invite, quotes[2].id), created);
+  const friend = address("friend@example.test");
+  await join({ id, invitation: invite }, friend);
+  const held = await web("reserve_stripe_test_checkout", friend.receipt, "https://tabehod.ai/status/current");
+  assert.equal(held.amountMinor, 313);
+  assert.equal(held.currency, "usd");
+});
+
 test("Stripe test checkout serializes the last seat and requires a bound matching session", async () => {
   await setup();
   const cohort = { id: randomUUID(), invitation: hash(randomUUID()) };
-  const amount = 550;
+  const preview = (await quoteRunpod())[1];
+  const amount = preview.amountMinor;
   const returnUrl = `https://tabehod.ai/status/${cohort.id}`;
-  await query(null, `INSERT INTO tabehodai_cohort.stripe_test_prices (duration_seconds, currency, amount_minor)
-    VALUES (3600, 'usd', ${amount})`);
-  const createTestCohort = () => web("create_stripe_test_cohort", owner, cohort.id, model, 3600, 1, 1, cohort.invitation);
+  const createTestCohort = () => web("create_stripe_test_cohort", owner, cohort.id, model, 3600, 1, 1, cohort.invitation, preview.id);
   await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 32 * 60");
-  await rejects(createTestCohort(), "TH422");
+  await rejects(createTestCohort(), "TH412");
   await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 60 * 60 - 1");
-  await rejects(createTestCohort(), "TH422");
+  await rejects(createTestCohort(), "TH412");
   await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 60 * 60");
   await createTestCohort();
   const alpha = address("alpha@example.test");

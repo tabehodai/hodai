@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import type { Cohort, Offering, Organizer, TestCheckoutPrice } from "../../lib/cohort-pilot";
+import type { Cohort, Offering, Organizer, TestCheckoutQuote, TestCheckoutQuotes } from "../../lib/cohort-pilot";
 import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem, testPriceLabel } from "./pilot-client";
 
 function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
@@ -67,11 +67,30 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   );
 }
 
-function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, onCreate }: {
+function TestPriceAssumptions({ quote }: { quote: TestCheckoutQuote }) {
+  const runpodPrice = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 6 })
+    .format(quote.runpodTotalMicros / 1_000_000);
+  return (
+    <>
+      <p className="small">
+        Runpod estimate {runpodPrice} for {quote.gpuCount} × {quote.gpuModel}.
+        {" "}{durationLabel(quote.billableSeconds)} billed, including {durationLabel(quote.startupSeconds)} for startup
+        and {durationLabel(quote.teardownSeconds)} for teardown. Split across {quote.seatCount} {quote.seatCount === 1 ? "seat" : "seats"}.
+      </p>
+      <p className="small">
+        {quote.markupBps / 100}% markup. Estimated Stripe fee {testPriceLabel({ currency: "usd", amountMinor: quote.stripeFeeMinor })} per paid seat
+        ({quote.stripeFeeBps / 100}% + {testPriceLabel({ currency: "usd", amountMinor: quote.stripeFeeFixedMinor })}).
+      </p>
+      <p className="small">Source {quote.source}, quoted <DateTime value={quote.quotedAt} />.</p>
+    </>
+  );
+}
+
+function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutQuotes, onCreate }: {
   ownerId: string;
   offerings: Offering[];
   recruitingOnly?: boolean;
-  testCheckoutPrices?: Record<number, TestCheckoutPrice>;
+  testCheckoutQuotes?: TestCheckoutQuotes;
   onCreate: (cohort: Cohort) => void;
 }) {
   const [selectedModel, setSelectedModel] = useState("");
@@ -80,29 +99,33 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
   const [seats, setSeats] = useState("1");
   const [selectedDuration, setSelectedDuration] = useState(0);
   const [testCheckout, setTestCheckout] = useState(false);
-  const requestId = useRef<string | null>(null);
+  const request = useRef<{ cohortId: string; quoteId?: string } | null>(null);
   const offering = offerings.find(({ model }) => model === selectedModel) ?? offerings[0];
   const duration = offering?.durationOptionsSeconds.includes(selectedDuration)
     ? selectedDuration : offering?.durationOptionsSeconds[0];
-  const price = duration && offering.joinWindowSeconds >= 60 * 60 ? testCheckoutPrices?.[duration] : undefined;
+  const quote = duration ? testCheckoutQuotes?.[duration]?.[Number(seats)] : undefined;
+  const price = quote?.model === offering?.model ? quote : undefined;
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    if (saving || (testCheckout && !price)) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     setError("");
     setSaving(true);
-    requestId.current ??= crypto.randomUUID();
+    const quoteId = testCheckout ? price?.id : undefined;
+    if (!request.current || request.current.quoteId !== quoteId) {
+      request.current = { cohortId: crypto.randomUUID(), quoteId };
+    }
     try {
       const cohort = await pilotAction<Cohort>("create", {
         ownerId,
-        cohortId: requestId.current,
+        cohortId: request.current.cohortId,
         model: fields.get("model"),
         durationSeconds: Number(fields.get("duration")),
         memberCount: Number(fields.get("seats")),
         concurrency: Number(fields.get("concurrency")),
-        ...(fields.get("checkoutMode") === "stripe-test" && { checkoutMode: "stripe-test" }),
+        ...(quoteId && { checkoutMode: "stripe-test", testQuoteId: quoteId }),
       });
       onCreate(cohort);
     } catch (cause) {
@@ -117,7 +140,7 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
 
   return (
     <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create} aria-busy={saving}
-        onChange={() => { requestId.current = null; }}>
+        onChange={() => { request.current = null; }}>
       {recruitingOnly && !testCheckout && <p>Share a signup link to see who’s interested. Your group can arrange funding separately.</p>}
       <div className="pilot-field">
         <label htmlFor="pilot-model">Model</label>
@@ -125,7 +148,6 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
           setSelectedModel(event.currentTarget.value);
           setSelectedDuration(0);
           setSeats("1");
-          setTestCheckout(false);
         }}>
           {offerings.map(({ model }) => <option key={model}>{model}</option>)}
         </select>
@@ -134,14 +156,13 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
         <label htmlFor="pilot-duration">Duration</label>
         <select id="pilot-duration" name="duration" value={duration} aria-describedby="pilot-duration-help" onChange={(event) => {
           setSelectedDuration(Number(event.currentTarget.value));
-          setTestCheckout(false);
         }}>
           {offering.durationOptionsSeconds.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
         </select>
         <p className="small" id="pilot-duration-help">{testCheckout ? "Planned cohort duration."
           : recruitingOnly ? "Planned access window after funding and capacity are approved." : "Time starts when access is ready."}</p>
       </div>
-      {price && (
+      {(price || testCheckout) && (
         <div className="pilot-field">
           <label htmlFor="pilot-payment">Seat payment</label>
           <select id="pilot-payment" name="checkoutMode" value={testCheckout ? "stripe-test" : ""} onChange={(event) => {
@@ -150,7 +171,13 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
             <option value="">{recruitingOnly ? "Arrange funding separately" : "Existing funded pilot"}</option>
             <option value="stripe-test">Stripe test checkout</option>
           </select>
-          {testCheckout && <p id="pilot-payment-help" className="small">{testPriceLabel(price)} per test seat. This cohort is for checkout testing only.</p>}
+          {testCheckout && <div id="pilot-payment-help" aria-live="polite">
+            {price ? <>
+              <p><strong>{testPriceLabel(price)} per test seat</strong>, including the Stripe fee.</p>
+              <TestPriceAssumptions quote={price} />
+              <p className="small">Quote valid until <DateTime value={price.expiresAt} />. Checkout testing only.</p>
+            </> : <p className="small">No current test price for these options. Change the duration or seat count, or refresh status.</p>}
+          </div>}
         </div>
       )}
       <div className="pilot-fields-pair" key={offering.model + "-limits"}>
@@ -167,7 +194,7 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
         </div>
       </div>
       <div className="pilot-actions">
-        <button disabled={saving}>{saving ? "Creating…" : "Create cohort"}</button>
+        <button disabled={saving || (testCheckout && !price)}>{saving ? "Creating…" : "Create cohort"}</button>
         {error && <p className="error" role="alert">{error}</p>}
       </div>
     </form>
@@ -185,6 +212,7 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
           <CohortStatus cohort={cohort} />
         </div>
         <CohortFacts cohort={cohort} />
+        {cohort.testQuote && <TestPriceAssumptions quote={cohort.testQuote} />}
         {recruiting && <p>{cohort.joinedCount} {cohort.joinedCount === 1 ? "signup" : "signups"} so far. Access requires separate funding and available capacity.</p>}
         {cohort.attentionCode && <p className="error">This cohort needs operator attention.</p>}
       </section>
@@ -308,7 +336,7 @@ export function OrganizerPortal() {
           : <section aria-labelledby="pilot-new-heading">
               <h2 className="pilot-new-heading" id="pilot-new-heading">New cohort</h2>
               <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly}
-                testCheckoutPrices={organizer.testCheckoutPrices} onCreate={onCreate} />
+                testCheckoutQuotes={organizer.testCheckoutQuotes} onCreate={onCreate} />
             </section>}
       </div>
     </>

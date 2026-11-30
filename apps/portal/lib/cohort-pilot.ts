@@ -9,6 +9,26 @@ export type Offering = {
 };
 
 export type TestCheckoutPrice = { currency: "usd" | "eur" | "gbp"; amountMinor: number };
+export type TestCheckoutQuote = TestCheckoutPrice & {
+  id: string;
+  model: string;
+  durationSeconds: number;
+  seatCount: number;
+  gpuModel: string;
+  gpuCount: number;
+  startupSeconds: number;
+  teardownSeconds: number;
+  billableSeconds: number;
+  runpodTotalMicros: number;
+  source: string;
+  quotedAt: string;
+  expiresAt: string;
+  markupBps: number;
+  stripeFeeBps: number;
+  stripeFeeFixedMinor: number;
+  stripeFeeMinor: number;
+};
+export type TestCheckoutQuotes = Record<number, Record<number, TestCheckoutQuote>>;
 export type TestPaymentState = "available" | "pending" | "paid";
 
 type CohortFacts = {
@@ -32,6 +52,7 @@ export type Cohort = Invite & {
   members: { id: string; email: string; confirmedAt: string | null; testPaymentState?: TestPaymentState }[];
   inviteUrl: string;
   attentionCode?: string | null;
+  testQuote?: TestCheckoutQuote;
 };
 
 export type Member = CohortFacts & {
@@ -49,6 +70,6 @@ export type Organizer = {
   offerings: Offering[];
   cohorts: Cohort[];
   recruitingOnly?: boolean;
-  testCheckoutPrices?: Record<number, TestCheckoutPrice>;
+  testCheckoutQuotes?: TestCheckoutQuotes;
 };
 export type Claim = { apiBase: string; model: string; key: string };

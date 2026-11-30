@@ -44,10 +44,19 @@ Recruiting cohorts record interest and show the organizer a roster of unverified
 
 ## Stripe test seats
 
-Priced test cohorts snapshot the operator's configured price at creation.
-Public status exposes the per-seat terms and aggregate test payment count.
-The original signup receipt exposes that member's payment state. The
-organizer can see each signup's test payment state.
+The operator configures a dated Runpod quote and explicit markup and card fees
+for each priced model and duration. `stripe_test_quotes()` returns current USD
+previews keyed by duration in seconds and paying seat count. Each preview has a
+fingerprint of the inputs and calculated terms. Use it as the last argument to
+`create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text, text)`.
+A changed, missing or expired quote returns `TH412`. The accepted quote and
+per-seat amount are saved together. Replaying the same creation returns those
+saved terms even after the operator updates the quote.
+
+Public status exposes the saved per-seat price and aggregate test payment count.
+The original signup receipt shows that friend's own test payment state. The
+organizer can also see the saved quote and each signup's test payment state.
+Earlier USD, EUR and GBP cohorts keep their saved fixed prices.
 
 The portal reserves one seat before asking Stripe to create a session.
 Pending reservations and recorded test payments both count against the
