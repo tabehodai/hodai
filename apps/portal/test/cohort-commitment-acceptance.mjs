@@ -56,6 +56,14 @@ test("organizers publish their own caps and friends enroll without sharing their
     await group.getByLabel("Ends").fill("11:00");
   }
   await clickAction(organizer, "Publish proposed times", "publish-peak-windows");
+  const earlyDuplicate = await openFriend("FIRST@EXAMPLE.TEST");
+  await clickAction(earlyDuplicate, "Register interest", "join");
+  await clickAction(early, "Refresh status", "member");
+  for (const [page, preference] of [[early, 1], [earlyDuplicate, 2]]) {
+    await page.getByRole("region", { name: "Peak hours" }).getByRole("checkbox").nth(preference - 1).check();
+    const vote = await clickAction(page, "Save preferences", "save-peak-preferences");
+    assert.deepEqual(vote.peakPlan.preferredWindowIds, [preference]);
+  }
   await organizer.getByRole("checkbox").first().check();
   await clickAction(organizer, "Choose peak hours", "choose-peak-windows");
   await organizer.getByRole("button", { name: "Add a tier" }).click();
@@ -82,6 +90,14 @@ test("organizers publish their own caps and friends enroll without sharing their
   const enrolled = await clickAction(early, "Register for this tier", "choose-commitment-tier");
   assert.equal(enrolled.selectedCommitmentTierId, 1);
   assert.equal(enrolled.commitmentPlan.planId, planId);
+  assert.deepEqual(enrolled.peakPlan.preferredWindowIds, [1]);
+  await clickAction(earlyDuplicate, "Refresh status", "member");
+  await earlyDuplicate.getByLabel("Choose a tier").selectOption("2");
+  const maskedEnrollment = await clickAction(earlyDuplicate, "Register for this tier", "choose-commitment-tier");
+  assert.equal(maskedEnrollment.selectedCommitmentTierId, 2);
+  assert.deepEqual(maskedEnrollment.peakPlan.preferredWindowIds, [2]);
+  assert.deepEqual(Object.keys(maskedEnrollment.peakPlan).sort(), Object.keys(enrolled.peakPlan).sort());
+  await earlyDuplicate.getByRole("heading", { name: "Always open" }).waitFor();
   const own = early.getByRole("region", { name: "Your proposed tier" });
   await own.getByRole("heading", { name: "Morning ensemble" }).waitFor();
   assert.ok((await own.innerText()).includes("Closed to new requests"));

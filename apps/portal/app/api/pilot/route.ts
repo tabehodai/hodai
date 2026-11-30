@@ -251,6 +251,10 @@ async function commitmentChoice(request: NextRequest, body: Record<string, unkno
       submittedSignup(request, cohortId, seed) ? tokenHash(inviteToken(cohortId)) : null,
     ],
   ));
+  // A masked duplicate has the same private preference view as its own receipt page.
+  if (member.peakPlan && !member.peakPlan.preferredWindowIds) {
+    member.peakPlan.preferredWindowIds = signupPreferences(request, cohortId, seed);
+  }
   return commitmentReply(member, cohortId, seed);
 }
 
