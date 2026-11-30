@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS cohorts (
 -- Cohorts from the configured pilot retain their existing activation behavior.
 ALTER TABLE cohorts ADD COLUMN IF NOT EXISTS funding_approved boolean NOT NULL DEFAULT true
   CHECK (funding_approved OR state = 'open');
-ALTER TABLE cohorts ALTER COLUMN funding_approved DROP DEFAULT;
+-- Earlier configured-pilot writers omit this column after a release rollback.
+ALTER TABLE cohorts ALTER COLUMN funding_approved SET DEFAULT true;
 
 CREATE INDEX IF NOT EXISTS cohorts_owner_idx ON cohorts (owner_id, created_at DESC);
 

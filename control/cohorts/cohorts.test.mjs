@@ -163,6 +163,17 @@ test("organizer boundaries, invite expiry and bounded unverified signups", async
   assert.equal((await web("member_status", late.receipt)).confirmedAt, null);
 });
 
+test("rolling back to an earlier cohort writer preserves configured pilot funding", async () => {
+  await setup();
+  // The previous release's create_cohort function omits funding_approved.
+  const insert = `INSERT INTO tabehodai_cohort.cohorts
+    (id, owner_id, model, duration_seconds, member_count, concurrency, invite_hash, created_at, join_expires_at)
+    VALUES ('${randomUUID()}', '${owner}', '${model}', 60, 1, 1, '${hash(randomUUID())}', now(), now() + interval '1 hour')
+    RETURNING funding_approved`;
+  await rejects(query("web", insert), "42501");
+  assert.equal(await query("owner", insert), "t");
+});
+
 test("unfunded recruitment records interest without mail or runner capacity", async () => {
   await setup();
   assert.deepEqual(await web("recruiting_offerings"), await web("offerings"));
