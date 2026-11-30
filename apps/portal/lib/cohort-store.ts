@@ -29,6 +29,14 @@ export async function cohortQuery<T>(call: string, values: unknown[] = [], clien
   return result.rows[0].value;
 }
 
+export async function memberStatus<T>(receipt: string) {
+  const { rows } = await database().query<{ value: T; checkedAt: Date }>(
+    'SELECT tabehodai_cohort.member_status($1::text) AS value, statement_timestamp() AS "checkedAt"',
+    [receipt],
+  );
+  return rows[0];
+}
+
 export async function redeemClaim(claimHash: string): Promise<Claim | null> {
   const apiBase = publicApiBase();
   const wrappingKey = credentialKey();

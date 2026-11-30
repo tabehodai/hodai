@@ -17,7 +17,7 @@ import {
   tokenHash,
   UUID,
 } from "../../../lib/cohort-session";
-import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
+import { cohortQuery, memberStatus, redeemClaim } from "../../../lib/cohort-store";
 import { matchesPortalOrigin } from "../../../lib/config";
 import { guardPilotIngress, withOrganizerAuth } from "../../../lib/pilot-ingress";
 import { cancelStripeTestCheckout, startStripeTestCheckout, stripeTestConfig } from "../../../lib/stripe-test-checkout";
@@ -36,9 +36,15 @@ async function findInvite(token: string) {
 }
 
 async function findMember(seed: string, cohortId: string) {
-  const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
-  if (member?.testCheckout) member.testCheckoutEnabled = Boolean(stripeTestConfig());
-  return member;
+  const { value: member, checkedAt } = await memberStatus<PublicRecord<Member> | null>(receiptHash(seed, cohortId));
+  if (!member) return null;
+  const status: FriendSignupStatus = publicRecord(member);
+  if (status.testCheckout) status.testCheckoutEnabled = Boolean(stripeTestConfig());
+  // A changing count would reveal whether a submitted address was already on the list.
+  if (member.fundingApproved === false && !member.testCheckout && Date.parse(member.joinExpiresAt) <= checkedAt.getTime()) {
+    status.interestCount = member.joinedCount;
+  }
+  return status;
 }
 
 function reply(data: unknown, status = 200) {
@@ -166,8 +172,7 @@ async function checkoutRequest(request: NextRequest, body: Record<string, unknow
   try {
     if (body.action === "cancel-checkout") {
       await cancelStripeTestCheckout(config, receipt);
-      const updated = await findMember(seed, cohortId);
-      return reply(updated && publicRecord(updated));
+      return reply(await findMember(seed, cohortId));
     }
     // POST already verified this origin against the configured public hosts.
     const origin = request.headers.get("origin") ?? pilotOrigin();
@@ -240,16 +245,8 @@ export async function POST(request: NextRequest) {
         const seed = memberSeed(request);
         const { cohortId } = body;
         if (seed && typeof cohortId === "string" && UUID.test(cohortId)) {
-          const checkedAt = Date.now();
           const member = await findMember(seed, cohortId);
-          if (member) {
-            const status: FriendSignupStatus = publicRecord(member);
-            // A changing count would reveal whether a submitted address was already on the list.
-            if (member.fundingApproved === false && !member.testCheckout && Date.parse(member.joinExpiresAt) <= checkedAt) {
-              status.interestCount = member.joinedCount;
-            }
-            return reply(status);
-          }
+          if (member) return reply(member);
 
           // A duplicate-address signup still gets a pending view. It never sees
           // the other receipt's confirmation, delivery, or claim state.

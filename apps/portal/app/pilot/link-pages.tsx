@@ -132,8 +132,9 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
     setCheckoutBusy(true);
     try {
       if (cancel) {
-        const member = await pilotAction<Member>("cancel-checkout", { cohortId });
-        setSnapshot({ member, checkedAt: new Date().toISOString() });
+        const member = await pilotAction<Member | null>("cancel-checkout", { cohortId });
+        if (member) setSnapshot({ member, checkedAt: new Date().toISOString() });
+        else await load();
       } else {
         const { url } = await pilotAction<{ url: string }>("checkout", { cohortId });
         window.location.assign(url);
@@ -147,7 +148,7 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
 
   const refresh = <button className="secondary" onClick={load} disabled={loading || checkoutBusy}>{loading ? "Refreshing…" : "Refresh status"}</button>;
 
-  if (snapshot) {
+  if (snapshot?.member.cohortId === cohortId) {
     const { member, checkedAt } = snapshot;
     const checkoutPending = member.testPaymentState === "pending";
     const canCheckout = member.testCheckout && member.testCheckoutEnabled && (checkoutPending
