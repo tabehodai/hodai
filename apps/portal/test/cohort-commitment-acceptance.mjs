@@ -6,10 +6,11 @@ import { chromium } from "playwright";
 import { databaseUrl, psql, startPortal } from "./cohort-fixtures.mjs";
 
 async function clickAction(page, label, action, status = 200) {
-  const pending = page.waitForResponse((response) => response.url().endsWith("/api/pilot")
-    && response.request().method() === "POST" && response.request().postDataJSON()?.action === action);
-  await page.getByRole("button", { name: label, exact: true }).click();
-  const response = await pending;
+  const [response] = await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith("/api/pilot")
+      && response.request().method() === "POST" && response.request().postDataJSON()?.action === action),
+    page.getByRole("button", { name: label, exact: true }).click({ timeout: 10_000 }),
+  ]);
   assert.equal(response.status(), status);
   if (action !== "join" || status !== 200) return response.json();
 }
@@ -44,6 +45,9 @@ test("organizers publish their own caps and friends enroll without sharing their
   const early = await openFriend("first@example.test", "America/Los_Angeles");
   await clickAction(early, "Register interest", "join");
   await early.getByRole("heading", { name: "Interest registered" }).waitFor();
+  const earlyDuplicate = await openFriend("FIRST@EXAMPLE.TEST");
+  await clickAction(earlyDuplicate, "Register interest", "join");
+  await earlyDuplicate.getByRole("heading", { name: "Interest registered" }).waitFor();
 
   const fresh = await openFriend("fresh@example.test");
 
@@ -56,10 +60,8 @@ test("organizers publish their own caps and friends enroll without sharing their
     await group.getByLabel("Ends").fill("11:00");
   }
   await clickAction(organizer, "Publish proposed times", "publish-peak-windows");
-  const earlyDuplicate = await openFriend("FIRST@EXAMPLE.TEST");
-  await clickAction(earlyDuplicate, "Register interest", "join");
-  await clickAction(early, "Refresh status", "member");
   for (const [page, preference] of [[early, 1], [earlyDuplicate, 2]]) {
+    await clickAction(page, "Refresh status", "member");
     await page.getByRole("region", { name: "Peak hours" }).getByRole("checkbox").nth(preference - 1).check();
     const vote = await clickAction(page, "Save preferences", "save-peak-preferences");
     assert.deepEqual(vote.peakPlan.preferredWindowIds, [preference]);
