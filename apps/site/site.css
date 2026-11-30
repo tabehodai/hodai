@@ -38,7 +38,14 @@ body {
 .site-header {
     display: flex;
     align-items: center;
+    gap: 0.65rem;
     min-block-size: 5rem;
+}
+
+.wordmark-logo {
+    display: block;
+    flex: none;
+    object-fit: contain;
 }
 
 .wordmark {
