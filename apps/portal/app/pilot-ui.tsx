@@ -6,12 +6,19 @@ export function PortalHeader({ role, action }: {
   role?: "Member portal" | "Operator console" | "Cohort pilot";
   action?: ReactNode;
 }) {
+  const brand = (
+    <>
+      <img className="brand-icon" src="/tabehodai.svg" alt="" width={40} height={42} />
+      tabehodai
+    </>
+  );
+
   return (
     <header className="masthead">
       <div className="masthead-brand">
         {role === "Operator console"
-          ? <span className="brand">tabehodai</span>
-          : <a className="brand" href="/" aria-label="Tabehodai home">tabehodai</a>}
+          ? <span className="brand">{brand}</span>
+          : <a className="brand" href="/" aria-label="Tabehodai home">{brand}</a>}
         <span className="brand-name" lang="ja">食べ放題</span>
       </div>
       {role === "Operator console" && <span className="role">{role}</span>}

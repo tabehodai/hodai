@@ -43,6 +43,8 @@ test("Caddy serves the public site and keeps each hostname's portal actions same
     .replace("/opt/tabehodai/apps/site", directory));
   await writeFile(join(directory, "index.html"), '<a href="/login">Sign in</a>\n');
   await writeFile(join(directory, "site.css"), "html { color-scheme: dark; }\n");
+  const logo = await readFile("../site/tabehodai.svg", "utf8");
+  await writeFile(join(directory, "tabehodai.svg"), logo);
   const ingress = `http://127.0.0.1:${port}`;
   const log = await startProcess(t, "caddy", ["run", "--adapter", "caddyfile", "--config", config], {
     env: {
@@ -76,6 +78,15 @@ test("Caddy serves the public site and keeps each hostname's portal actions same
   assert.equal(landing.status, 200);
   assert.match(await landing.text(), /href="\/login">Sign in/);
   assert.match((await request("/site.css", "https")).headers.get("Content-Type"), /^text\/css/);
+  for (const hostname of [host, legacyHost]) {
+    const image = await request("/tabehodai.svg", "https", { hostname });
+    assert.equal(image.status, 200);
+    assert.match(image.headers.get("Content-Type"), /^image\/svg\+xml/);
+    assert.equal(await image.text(), logo);
+    assert.equal((await request("/tabehodai.svg", "https", { hostname, method: "HEAD" })).status, 200);
+    assert.equal((await request("/tabehodai.svg", "https", { hostname, method: "POST" })).status, 404);
+  }
+  assert.equal((await request("/tabehodai.svg", "https", { hostname: "unknown.example.test" })).status, 404);
   const cohortId = "01234567-89ab-4cde-8fff-0123456789ab";
   for (const path of ["/login", "/member", "/join", "/confirm", "/access", `/status/${cohortId}`]) {
     const page = await request(path, "https");
