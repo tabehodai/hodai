@@ -18,6 +18,22 @@ interrupted worker can be replaced after that lease expires.
 
 ## Configuration
 
+Run the configuration check with the worker's environment loaded.
+
+```sh
+node control/worker/run.mjs --check-config
+```
+
+Exit `0` means the settings passed the startup checks. The output shows whether
+launch is enabled (`yes`) or disabled (`no`). Exit `1` reports missing or
+invalid settings without printing their values. Set
+`TABEHODAI_PILOT_ALLOW_LAUNCH` explicitly for this check. Recovery settings
+are required with either value. Exit `2` means invalid command arguments.
+
+The check reads local settings and exits before worker startup. It checks that
+the database connection string is present. Database access, the runner
+allowance, the gateway, and SMTP delivery require separate verification.
+
 | Variable | Value |
 | --- | --- |
 | `TABEHODAI_COHORT_WORKER_DATABASE_URL` | Connection string for the worker role |
