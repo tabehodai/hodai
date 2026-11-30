@@ -203,9 +203,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tabehodai-cohort-web.service tabehodai-cohort-operator.service \
   tabehodai-cohort-ingress.service "tabehodai-cohort-worker@$pilot_worker_user.service"
 curl --fail --silent --show-error --output /dev/null \
-  -H "Host: $pilot_host" http://127.0.0.1:18308/pilot/join
+  -H "Host: $pilot_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/pilot/join
 curl --silent --output /dev/null --write-out '%{http_code}\n' \
-  -H "Host: $pilot_host" http://127.0.0.1:18308/operator
+  -H "Host: $pilot_host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:18308/operator
 curl --silent --output /dev/null --write-out '%{http_code}\n' \
   http://127.0.0.1:18301/operator
 ```
@@ -222,15 +222,28 @@ test to verify signup, confirmation, claim, and cleanup against fixtures.
 
 After an approved ingress change, configure Cloudflare Tunnel to forward the
 pilot hostname to `http://127.0.0.1:18308`. Set the origin HTTP Host header to
-the value of `TABEHODAI_PILOT_HOST`. Redirect HTTP to HTTPS at the edge. If the
-host uses management-plane Terraform, promote the tunnel and DNS changes
+the value of `TABEHODAI_PILOT_HOST`. If the host uses management-plane
+Terraform, promote the tunnel and DNS changes
 through its existing release workflow.
 [Cloudflare Tunnel origin parameters](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)
 
-Rate-limit `POST /api/pilot` and `POST /api/member` by client IP at the HTTPS
-edge. Bypass cache for all pilot HTML and both POST endpoints. Keep raw request
-URLs, bodies, and credential headers out of request logs. The Caddy origin
-adds a body cap, adds `no-store` to HTML and action responses, and forwards
-only explicit public paths. It listens on loopback with access logs disabled.
+Keep the Caddy listener on loopback, reachable by the local Cloudflare Tunnel.
+Caddy uses Cloudflare's `X-Forwarded-Proto` to redirect HTTP page requests to
+HTTPS without their query string. It accepts the two public POST paths only
+over HTTPS. The portal reads Cloudflare's `CF-Connecting-IP` from the tunnel
+request. Keep the Cloudflare visitor IP header enabled.
+[Cloudflare request headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
+
+The web service gives each client IP 30 requests per minute across
+`POST /api/pilot` and `POST /api/member`. It uses a fixed window in one web
+process and tracks up to 4,096 IPs per window. Excess requests get 429 and a
+`Retry-After` header. A portal restart clears the counters. Caddy caps request
+bodies, sets `no-store` on HTML and action responses, and serves only the
+public paths. It keeps access logs and HTTP request error logs disabled.
+
+After building the portal, run `node --experimental-strip-types --test test/pilot-ingress.mjs`
+from `apps/portal` to test these controls with local Caddy and Next.js
+processes.
+
 Publish the Pages link only after the HTTPS public routes and private operator
 boundary pass the production smoke checks.

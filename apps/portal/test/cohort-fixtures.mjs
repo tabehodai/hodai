@@ -43,14 +43,14 @@ async function listen(server, t) {
   return server.address().port;
 }
 
-async function reservePort() {
+export async function reservePort() {
   const server = createServer();
   const port = await listen(server);
   await new Promise((resolve) => server.close(resolve));
   return port;
 }
 
-async function startProcess(t, bin, args, { cwd, env, label, ready, probe }) {
+export async function startProcess(t, bin, args, { cwd, env, label, ready, probe }) {
   const child = spawn(bin, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => {
     child.once("close", resolve);
