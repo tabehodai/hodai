@@ -242,8 +242,8 @@ through its existing release workflow.
 
 Keep the Caddy listener on loopback, reachable by the local Cloudflare Tunnel.
 Caddy uses Cloudflare's `X-Forwarded-Proto` to redirect HTTP page requests to
-HTTPS without their query string. It accepts the two public POST paths only
-over HTTPS. The portal reads Cloudflare's `CF-Connecting-IP` from the tunnel
+HTTPS without their query string. It accepts public POST paths only over
+HTTPS. The portal reads Cloudflare's `CF-Connecting-IP` from the tunnel
 request. Keep the Cloudflare visitor IP header enabled.
 [Cloudflare request headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
 
@@ -253,6 +253,11 @@ process and tracks up to 4,096 IPs per window. Excess requests get 429 and a
 `Retry-After` header. A portal restart clears the counters. Caddy caps request
 bodies, sets `no-store` on HTML and action responses, and serves only the
 public paths. It keeps access logs and HTTP request error logs disabled.
+
+The canonical hostname also accepts `POST /api/stripe/webhook` over HTTPS.
+Caddy caps the webhook body at 64 KiB. The portal verifies Stripe's signature
+before processing any configured sandbox events.
+[Stripe sandbox setup](../../docs/runbooks/friend-pilot.md#try-stripe-checkout-in-a-sandbox)
 
 After building the portal, run `node --experimental-strip-types --test test/pilot-ingress.mjs`
 from `apps/portal` to test these controls with local Caddy and Next.js

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { request as send } from "node:http";
 import { join } from "node:path";
@@ -32,6 +33,9 @@ test("Caddy serves the public site and keeps each hostname's portal actions same
     TABEHODAI_PORTAL_ORIGIN: origin,
     TABEHODAI_PORTAL_LEGACY_ORIGIN: legacyOrigin,
     TABEHODAI_COHORT_DATABASE_URL: "postgresql://unused@127.0.0.1:1/unused",
+    TABEHODAI_STRIPE_TEST_SECRET_KEY: "sk_test_fixture",
+    TABEHODAI_STRIPE_TEST_WEBHOOK_SECRET: "whsec_fixture",
+    TABEHODAI_STRIPE_FIXTURE_ORIGIN: "http://127.0.0.1:1",
   });
   const directory = await scratch(t);
   const port = await reservePort();
@@ -70,7 +74,7 @@ test("Caddy serves the public site and keeps each hostname's portal actions same
       try {
         const chunks = [];
         for await (const chunk of incoming) chunks.push(chunk);
-        resolve(new Response(Buffer.concat(chunks), { status: incoming.statusCode, headers: incoming.headers }));
+        resolve(new Response(chunks.length ? Buffer.concat(chunks) : null, { status: incoming.statusCode, headers: incoming.headers }));
       } catch (error) {
         reject(error);
       }
@@ -132,6 +136,27 @@ test("Caddy serves the public site and keeps each hostname's portal actions same
   assert.equal((await request("/pilot/status/private-marker", "http", { hostname: legacyHost })).status, 404);
   assert.equal((await request("/status/private-marker", "https")).status, 404);
   assert.equal((await request("/api/pilot", "https")).status, 404);
+  const webhook = "/api/stripe/webhook";
+  assert.equal((await request(webhook, "https")).status, 404);
+  const unsigned = await request(webhook, "https", { method: "POST", body: "{}" });
+  assert.equal(unsigned.status, 400);
+  assert.match(unsigned.headers.get("Cache-Control"), /no-store/);
+  assert.equal((await request(webhook, "http", { method: "POST", body: "{}" })).status, 404);
+  assert.equal((await request(webhook, "https", { hostname: legacyHost, method: "POST", body: "{}" })).status, 404);
+  assert.equal((await request(webhook, "https", { hostname: "unknown.example.test", method: "POST", body: "{}" })).status, 404);
+  const event = '{\n  "object": "event", "id": "evt_ingress", "livemode": false, "type": "payment_intent.created"\n}';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const deliver = (body, time = timestamp) => {
+    const digest = createHmac("sha256", "whsec_fixture").update(`${time}.${event}`).digest("hex");
+    return request(webhook, "https", {
+      method: "POST",
+      headers: { "Stripe-Signature": `t=${time},v1=${digest}`, "Content-Type": "application/json" },
+      body,
+    });
+  };
+  assert.equal((await deliver(event)).status, 204);
+  assert.equal((await deliver(JSON.stringify(JSON.parse(event)))).status, 400);
+  assert.equal((await deliver(event, timestamp - 360)).status, 400);
 
   const action = (path, client, scheme = "https", extra = {}, hostname = host) => request(path, scheme, {
     hostname,

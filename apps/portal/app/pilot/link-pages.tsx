@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 
 import { cohortLinkPrefix } from "../../../../control/cohorts/link-paths.mjs";
 import type { Claim, Invite, Member } from "../../lib/cohort-pilot";
-import { CohortFacts, CopyValue, Intro, MemberView, canJoin, pilotAction, problem, useLinkToken } from "./pilot-client";
+import { CohortFacts, CopyValue, Intro, MemberView, canJoin, canStartTestCheckout, pilotAction, problem, useLinkToken } from "./pilot-client";
 
 type Signup = { invite: Invite; hasSignup: boolean };
 
@@ -55,12 +55,15 @@ function SignupLink({ token }: { token?: string | null }) {
     }
   }
 
-  const open = signup && canJoin(signup.invite);
-  const recruiting = signup?.invite.fundingApproved === false;
+  const testCheckout = signup?.invite.testCheckout;
+  const open = signup && (testCheckout ? canStartTestCheckout(signup.invite) : canJoin(signup.invite));
+  const recruiting = signup?.invite.fundingApproved === false && !testCheckout;
   return (
     <>
       <Intro title="Join a pilot cohort">
-        {signup && open && !signup.hasSignup && (recruiting
+        {signup && open && !signup.hasSignup && (testCheckout
+          ? "Reserve one seat and try Stripe checkout with a test card."
+          : recruiting
           ? "Register your interest. Access depends on funding and available capacity."
           : "Want in? Confirm your email to claim a seat.")}
       </Intro>
@@ -87,10 +90,10 @@ function SignupLink({ token }: { token?: string | null }) {
               <div className="pilot-field">
                 <label htmlFor="signup-email">Email address</label>
                 <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required aria-describedby="signup-email-help" />
-                <p className="small" id="signup-email-help">{recruiting ? "Your organizer can see this address." : "We’ll send a confirmation link to this address."}</p>
+                <p className="small" id="signup-email-help">{recruiting || testCheckout ? "Your organizer can see this address." : "We’ll send a confirmation link to this address."}</p>
               </div>
               <div className="pilot-actions">
-                <button disabled={saving}>{saving ? "Submitting…" : recruiting ? "Register interest" : "Join pilot"}</button>
+                <button disabled={saving}>{saving ? "Submitting…" : testCheckout ? "Continue to test checkout" : recruiting ? "Register interest" : "Join pilot"}</button>
                 {error && <p className="error" role="alert">{error}</p>}
               </div>
             </form>
@@ -105,6 +108,7 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
   const [member, setMember] = useState<Member | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
 
   const load = useCallback(async () => {
     setError("");
@@ -120,13 +124,45 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
 
   useEffect(() => { void load(); }, [load]);
 
-  const refresh = <button className="secondary" onClick={load} disabled={loading}>{loading ? "Refreshing…" : "Refresh status"}</button>;
+  async function checkout(cancel: boolean) {
+    if (checkoutBusy) return;
+    setError("");
+    setCheckoutBusy(true);
+    try {
+      if (cancel) {
+        setMember(await pilotAction<Member>("cancel-checkout", { cohortId }));
+      } else {
+        const { url } = await pilotAction<{ url: string }>("checkout", { cohortId });
+        window.location.assign(url);
+      }
+    } catch (cause) {
+      setError(problem(cause));
+    } finally {
+      setCheckoutBusy(false);
+    }
+  }
+
+  const refresh = <button className="secondary" onClick={load} disabled={loading || checkoutBusy}>{loading ? "Refreshing…" : "Refresh status"}</button>;
 
   if (member) {
+    const checkoutPending = member.testPaymentState === "pending";
+    const canCheckout = member.testCheckout && member.testCheckoutEnabled && (checkoutPending
+      ? canJoin(member)
+      : member.testPaymentState === "available" && canStartTestCheckout(member) && member.testCheckout.paidCount < member.memberCount);
     return (
       <div className="narrow-view">
         <MemberView member={member}>
           <div className="pilot-actions">
+            {canCheckout && (
+              <button onClick={() => void checkout(false)} disabled={loading || checkoutBusy}>
+                {checkoutPending ? "Resume Stripe test checkout" : "Open Stripe test checkout"}
+              </button>
+            )}
+            {checkoutPending && member.testCheckoutEnabled && (
+              <button className="secondary" onClick={() => void checkout(true)} disabled={loading || checkoutBusy}>
+                Cancel test checkout
+              </button>
+            )}
             {refresh}
             {error && <p className="error" role="alert">{error}</p>}
           </div>

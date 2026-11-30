@@ -22,6 +22,7 @@ test("organizer accounts authorize separate cohorts and preserve legacy sign-in"
     INSERT INTO tabehodai_cohort.offer
       (model, duration_options_seconds, max_members, max_concurrency, join_window_seconds)
     VALUES ('${MODEL}', ARRAY[3600], 4, 4, 86400);
+    INSERT INTO tabehodai_cohort.stripe_test_prices VALUES (3600, 'usd', 500);
   `);
   const { origin, log } = await startPortal(t, {
     TABEHODAI_COHORT_DATABASE_URL: databaseUrl("organizer_test_web", databasePassword),
@@ -113,11 +114,16 @@ test("organizer accounts authorize separate cohorts and preserve legacy sign-in"
   assert.equal(organizer.handle, "new-organizer");
   assert.match(organizer.ownerId, /^acct-[a-f0-9]{26}$/);
   assert.deepEqual(organizer.cohorts, []);
+  assert.equal(organizer.testCheckoutPrices, undefined);
 
   const privateCohortOptions = { ...cohortOptions, cohortId: randomUUID() };
   await data(await action("create", { ...privateCohortOptions, ownerId: legacy }, { cookie: newCookie }), 409);
+  await data(await action("create", {
+    ...privateCohortOptions, ownerId: organizer.ownerId, checkoutMode: "stripe-test",
+  }, { cookie: newCookie }), 404);
   const ownCohort = await data(await action("create", { ...privateCohortOptions, ownerId: organizer.ownerId }, { cookie: newCookie }), 201);
   assert.equal(ownCohort.id, privateCohortOptions.cohortId);
+  assert.equal(ownCohort.testCheckout, undefined);
   assert.deepEqual((await view(priorLegacyCookie)).cohorts.map(({ id }) => id), [legacyCohort.id]);
 
   const secondAccount = await action("create-account", accountFields("second-organizer"));

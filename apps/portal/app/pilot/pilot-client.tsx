@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { CohortState, Invite, Member } from "../../lib/cohort-pilot";
+import type { CohortState, Invite, Member, TestCheckoutPrice } from "../../lib/cohort-pilot";
 
 export class PilotError extends Error {
   constructor(message: string, public status: number) {
@@ -68,6 +68,12 @@ export function durationLabel(seconds: number) {
   return `${amount} ${unit}${amount === 1 ? "" : "s"}`;
 }
 
+export function testPriceLabel({ amountMinor, currency }: TestCheckoutPrice) {
+  return new Intl.NumberFormat(undefined, {
+    style: "currency", currency, currencyDisplay: "code",
+  }).format(amountMinor / 100);
+}
+
 export function DateTime({ value }: { value: string }) {
   return (
     <time dateTime={value}>
@@ -93,26 +99,37 @@ export function canJoin(cohort: SignupWindow) {
   return cohort.state === "open" && Date.parse(cohort.joinExpiresAt) > Date.now();
 }
 
+// New Sessions must allow Stripe's 30-minute minimum plus time for creation.
+export function canStartTestCheckout(cohort: SignupWindow) {
+  return cohort.state === "open" && Date.parse(cohort.joinExpiresAt) - Date.now() >= 32 * 60 * 1000;
+}
+
 function accessExpired(cohort: AccessWindow) {
   return cohort.state === "active" && Boolean(cohort.expiresAt && Date.parse(cohort.expiresAt) <= Date.now());
 }
 
-export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow & Pick<Invite, "fundingApproved"> }) {
+export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow & Pick<Invite, "fundingApproved" | "testCheckout"> }) {
   const { label, className } = cohort.state === "open" && !canJoin(cohort)
     ? { label: "Signup closed", className: "unknown" }
-    : cohort.fundingApproved === false
+    : cohort.testCheckout
+      ? { label: "Stripe test checkout", className: "pending" }
+      : cohort.fundingApproved === false
       ? { label: "Recruiting", className: "pending" }
       : statusLabels[accessExpired(cohort) ? "ending" : cohort.state];
   return <span className={`status ${className ?? "unknown"}`}>{label}</span>;
 }
 
 export function CohortFacts({ cohort }: { cohort: Omit<Invite, "id"> }) {
-  const recruiting = cohort.fundingApproved === false;
+  const checkout = cohort.testCheckout;
+  const recruiting = cohort.fundingApproved === false && !checkout;
   return (
     <dl className="pilot-facts">
       <div><dt>{recruiting ? "Planned model" : "Model"}</dt><dd><code>{cohort.model}</code></dd></div>
       <div><dt>{recruiting ? "Planned duration" : "Duration"}</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
-      <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
+      <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
+        ? `${checkout.paidCount} of ${cohort.memberCount} test payments recorded`
+        : recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
+      {checkout && <div><dt>Test price per seat</dt><dd>{testPriceLabel(checkout)}</dd></div>}
       <div><dt>{recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
       {cohort.state === "open" && (
         <div><dt>{canJoin(cohort) ? "Signup closes" : "Signup closed"}</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
@@ -159,10 +176,12 @@ export function CopyValue({ label, value }: { label: string; value: string }) {
 }
 
 function memberLabel(member: Member) {
+  if (member.testPaymentState === "paid") return "Test payment recorded";
   if (member.state === "ended" || accessExpired(member)) return "This cohort has ended";
   if (member.state === "failed") return "This cohort is unavailable";
   if (member.state === "ending") return "This cohort is ending";
   if (member.state === "open" && !canJoin(member)) return "Signups are closed";
+  if (member.testCheckout) return member.testPaymentState === "pending" ? "Test checkout pending" : "Your test checkout";
   if (member.fundingApproved === false) return "Interest registered";
   if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
   if (member.state === "active") return "Access is ready";
@@ -172,6 +191,16 @@ function memberLabel(member: Member) {
 }
 
 function memberDetail(member: Member) {
+  if (member.testCheckout) {
+    if (member.testPaymentState === "paid") return "Stripe confirmed your test payment. This test seat does not start GPU access.";
+    if (!member.testPaymentState) return "Open signup status in the browser where you first joined.";
+    if (!member.testCheckoutEnabled) return "Stripe test checkout is currently unavailable.";
+    if (!canJoin(member)) return null;
+    if (member.testPaymentState === "pending") return "You can resume your checkout or refresh to check for a test payment.";
+    if (member.testCheckout.paidCount >= member.memberCount) return "All test seats have been taken.";
+    if (!canStartTestCheckout(member)) return "The window for new test checkouts has closed.";
+    return "Try checkout with a Stripe test card. This seat is for checkout testing only.";
+  }
   if (accessExpired(member) || (member.state === "open" && !canJoin(member))) return null;
   if (member.fundingApproved === false) return "Your organizer can see your signup. Access depends on funding and available capacity.";
   if (!member.confirmedAt && member.state === "open") return "Open the confirmation link in your email to claim a seat. Pending signups don’t hold a seat.";

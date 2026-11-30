@@ -17,7 +17,7 @@ const allowanceId = randomUUID();
 const wrappingKey = "fa".repeat(32);
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const literal = (str) => "'" + str.replaceAll("'", "''") + "'";
-const quote = (value) => typeof value === "number" ? String(value) : literal(value);
+const quote = (value) => value === null ? "NULL" : typeof value === "number" ? String(value) : literal(value);
 const call = (name, ...inputs) => `SELECT tabehodai_cohort.${name}(${inputs.map(quote).join(", ")})`;
 const role = (as, sql) => `SET ROLE tabehodai_cohort_${as}; ${sql}`;
 
@@ -46,7 +46,9 @@ async function rejects(queryPromise, code) {
 function setup() {
   execFileSync("psql", [...args, "-f", install], { stdio: "pipe" });
   return query(null, `
-    TRUNCATE tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
+    TRUNCATE tabehodai_cohort.stripe_test_checkouts, tabehodai_cohort.stripe_test_cohorts,
+             tabehodai_cohort.stripe_test_prices,
+             tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
     INSERT INTO tabehodai_cohort.offer (model, duration_options_seconds, max_members,
@@ -173,7 +175,7 @@ test("unfunded recruitment records interest without mail or runner capacity", as
   await rejects(web("create_recruiting_cohort", owner, ...terms), "TH409");
   await rejects(query("web", "UPDATE tabehodai_cohort.cohorts SET funding_approved = true"), "42501");
   await rejects(query("web", `SELECT tabehodai_cohort.insert_cohort(
-    '${organizer}', '${cohort.id}', '${model}', 3600, 2, 2, '${cohort.invitation}', true)`), "42501");
+    '${organizer}', '${cohort.id}', '${model}', 3600, 2, 2, '${cohort.invitation}', true, false)`), "42501");
   assert.equal(await web("cohort_status", owner, cohort.id), null);
 
   const alpha = address("alpha@example.test");
@@ -202,6 +204,87 @@ test("unfunded recruitment records interest without mail or runner capacity", as
   await rejects(query(null, `UPDATE tabehodai_cohort.cohorts SET state = 'queued' WHERE id = '${cohort.id}'`), "23514");
   // Even an erroneously inserted activation job cannot reserve the runner.
   await query(null, `INSERT INTO tabehodai_cohort.jobs (cohort_id, kind) VALUES ('${cohort.id}', 'activate')`);
+  assert.equal(await take(), null);
+  assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
+});
+
+test("Stripe test checkout serializes the last seat and requires a bound matching session", async () => {
+  await setup();
+  const cohort = { id: randomUUID(), invitation: hash(randomUUID()) };
+  const amount = 550;
+  const returnUrl = `https://tabehod.ai/status/${cohort.id}`;
+  await query(null, `INSERT INTO tabehodai_cohort.stripe_test_prices (duration_seconds, currency, amount_minor)
+    VALUES (3600, 'usd', ${amount})`);
+  await web("create_stripe_test_cohort", owner, cohort.id, model, 3600, 1, 1, cohort.invitation);
+  const alpha = address("alpha@example.test");
+  const beta = address("beta@example.test");
+  const reserve = (participant, target = returnUrl) => web("reserve_stripe_test_checkout", participant.receipt, target);
+  const find = (participant) => web("find_stripe_test_checkout", participant.receipt);
+  const bind = (attempt, session) => web("bind_stripe_test_checkout", attempt.id, session);
+  const cancel = (attempt) => web("cancel_unbound_stripe_test_checkout", attempt.id);
+  const settle = (attempt, session, status, event, paidAmount = amount, member = attempt.memberId) =>
+    web("settle_stripe_test_checkout", attempt.id, cohort.id, member, session, paidAmount, "usd", status, event);
+
+  await rejects(reserve(alpha), "TH404");
+  await rejects(query("web", "SELECT * FROM tabehodai_cohort.stripe_test_checkouts"), "42501");
+  await rejects(worker("find_stripe_test_checkout", alpha.receipt), "42501");
+  await join(cohort, alpha, beta);
+  const outcomes = await Promise.allSettled([reserve(alpha), reserve(beta)]);
+  const winners = outcomes.filter((outcome) => outcome.status === "fulfilled");
+  assert.equal(winners.length, 1);
+  assert.match(outcomes.find((outcome) => outcome.status === "rejected").reason.stderr, /TH409/);
+  const [winner, other] = outcomes[0].status === "fulfilled" ? [alpha, beta] : [beta, alpha];
+  const held = winners[0].value;
+  assert.equal(held.cohortId, cohort.id);
+  assert.equal(held.amountMinor, amount);
+  assert.equal(held.currency, "usd");
+  assert.equal(held.sessionId, null);
+  assert.equal(held.returnUrl, returnUrl);
+  assert.ok(Number.isInteger(held.expiresAt) && held.expiresAt > Date.now() / 1000 + 32 * 60);
+  assert.deepEqual(await reserve(winner, "https://fixture.example/changed"), held);
+  assert.deepEqual(await find(winner), held);
+  assert.equal(await find(other), null);
+  assert.equal(await settle(held, "cs_test_first", "paid", "evt_early"), false);
+  assert.equal(await bind(held, "cs_live_rejected"), false);
+  assert.equal(await bind(held, "cs_test_first"), true);
+  assert.equal(await bind(held, "cs_test_first"), true);
+  assert.equal(await bind(held, "cs_test_mismatch"), false);
+  assert.equal(await cancel(held), false);
+
+  // The local clock cannot release a bound Session.
+  await query(null, `UPDATE tabehodai_cohort.stripe_test_checkouts SET expires_at = now() - INTERVAL '1 second'
+    WHERE id = '${held.id}'`);
+  await rejects(reserve(other), "TH409");
+  assert.equal(await settle(held, "cs_test_first", "expired", null, amount + 1), false);
+  assert.equal(await settle(held, "cs_test_first", "expired", null, amount, randomUUID()), false);
+  assert.equal(await settle(held, "cs_test_first", "expired", null), true);
+  assert.equal(await settle(held, "cs_test_first", "paid", "evt_late"), true);
+
+  const unbound = await reserve(other);
+  assert.equal(await cancel(unbound), true);
+  assert.equal(await bind(unbound, "cs_test_canceled"), false);
+  const drifted = await reserve(winner);
+  await query(null, `UPDATE tabehodai_cohort.stripe_test_checkouts SET expires_at = now() + INTERVAL '30 minutes'
+    WHERE id = '${drifted.id}'`);
+  const next = await reserve(other);
+  assert.notEqual(next.id, drifted.id);
+  assert.equal(await bind(drifted, "cs_test_drifted"), false);
+  assert.equal(await bind(next, "cs_test_second"), true);
+  assert.equal(await settle(next, "cs_test_second", "paid", null), false);
+  assert.equal(await settle(next, "cs_test_second", "paid", "evt_paid"), true);
+  assert.equal(await settle(next, "cs_test_second", "paid", "evt_paid"), true);
+  assert.equal(await settle(next, "cs_test_second", "expired", "evt_late_expired"), true);
+  assert.equal(await find(other), null);
+  assert.equal((await web("member_status", other.receipt)).testPaymentState, "paid");
+  await rejects(reserve(other), "TH409");
+  await rejects(reserve(winner), "TH409");
+
+  const status = await web("cohort_status", owner, cohort.id);
+  assert.equal(status.testCheckout.paidCount, 1);
+  assert.equal(status.fundingApproved, false);
+  assert.equal(status.state, "open");
+  assert.equal(status.confirmedCount, 0);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
   assert.equal(await take(), null);
   assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
 });
