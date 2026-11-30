@@ -553,14 +553,12 @@ AS $body$
   ) FROM timing
 $body$;
 
--- The immutable terms projection is the proposed policy. Capacity approval and
--- an authorized runtime will need to bind to this exact plan and tier identity.
-CREATE OR REPLACE FUNCTION commitment_status(c cohorts, receipt_member uuid, include_totals boolean)
+CREATE OR REPLACE FUNCTION commitment_policy(c cohorts)
 RETURNS jsonb LANGUAGE sql STABLE
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
-  SELECT jsonb_build_object('commitmentPlan', jsonb_build_object(
-    'schemaVersion', 1, 'status', 'proposed', 'planId', p.plan_id, 'timeZone', peak.time_zone,
+  SELECT jsonb_build_object(
+    'schemaVersion', 1, 'planId', p.plan_id, 'timeZone', peak.time_zone,
     'windows', coalesce((SELECT jsonb_agg(jsonb_build_object(
       'id', w.window_id, 'weekday', w.weekday, 'startMinute', w.start_minute, 'endMinute', w.end_minute
     ) ORDER BY w.window_id) FROM cohort_peak_windows w WHERE w.cohort_id = c.id AND w.chosen AND EXISTS (
@@ -569,7 +567,22 @@ AS $body$
     'tiers', (SELECT jsonb_agg(jsonb_build_object(
       'id', t.tier_id, 'name', t.name, 'spots', t.spots, 'offPeakConcurrentRequests', t.off_peak_requests,
       'peakConcurrentRequests', t.peak_requests, 'peakWindowIds', t.peak_window_ids
-    ) || commitment_tier_timing(t, peak.time_zone, statement_timestamp())
+    ) ORDER BY t.tier_id) FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id)
+  )
+  FROM cohort_commitment_plans p LEFT JOIN cohort_peak_plans peak ON peak.cohort_id = p.cohort_id AND EXISTS (
+    SELECT FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id AND cardinality(t.peak_window_ids) > 0
+  )
+  WHERE p.cohort_id = c.id AND recruiting_interest_limit(c) IS NOT NULL
+$body$;
+
+CREATE OR REPLACE FUNCTION commitment_status(c cohorts, receipt_member uuid, include_totals boolean)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  WITH terms AS MATERIALIZED (SELECT commitment_policy(c) AS policy)
+  SELECT jsonb_build_object('commitmentPlan', policy || jsonb_build_object(
+    'status', 'proposed',
+    'tiers', (SELECT jsonb_agg(entry || commitment_tier_timing(t, policy->>'timeZone', statement_timestamp())
       || CASE WHEN include_totals THEN jsonb_build_object('remainingSpots', t.spots - (
         SELECT count(*) FROM cohort_commitment_enrollments e WHERE e.cohort_id = c.id AND e.tier_id = t.tier_id
       ), 'requestsReceived', (
@@ -577,15 +590,44 @@ AS $body$
           ON m.cohort_id = r.cohort_id AND m.receipt_hash = r.receipt_hash
         WHERE r.cohort_id = c.id AND r.tier_id = t.tier_id
       )) ELSE '{}'::jsonb END ORDER BY t.tier_id)
-    FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id)
+      FROM jsonb_array_elements(policy->'tiers') entry
+      JOIN cohort_commitment_tiers t ON t.cohort_id = c.id AND t.tier_id = (entry->>'id')::integer)
   )) || CASE WHEN receipt_member IS NOT NULL THEN jsonb_build_object('selectedCommitmentTierId', (
     SELECT r.tier_id FROM cohort_commitment_requests r JOIN members m ON m.receipt_hash = r.receipt_hash
     WHERE r.cohort_id = c.id AND m.cohort_id = c.id AND m.id = receipt_member
   )) ELSE '{}'::jsonb END
-  FROM cohort_commitment_plans p LEFT JOIN cohort_peak_plans peak ON peak.cohort_id = p.cohort_id AND EXISTS (
-    SELECT FROM cohort_commitment_tiers t WHERE t.cohort_id = c.id AND cardinality(t.peak_window_ids) > 0
-  )
-  WHERE p.cohort_id = c.id AND recruiting_interest_limit(c) IS NOT NULL
+  FROM terms WHERE policy IS NOT NULL
+$body$;
+
+-- Database-owner export for operator review. Browser and worker roles have no
+-- execute grant. An export supplies proposed terms and settled enrollments only.
+CREATE OR REPLACE FUNCTION settled_commitment_candidate(text, uuid, uuid)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  policy jsonb;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RETURN NULL;
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE owner_id = $1 AND id = $2 AND join_expires_at <= statement_timestamp()
+  FOR SHARE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  -- A writer may have acquired the cohort lock just before signup closed.
+  -- Read terms and enrollments in fresh snapshots after that writer commits.
+  policy := commitment_policy(c);
+  IF (policy->>'planId')::uuid IS DISTINCT FROM $3 OR policy IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN jsonb_build_object('owner', c.owner_id, 'requestId', c.id, 'plan', policy,
+    'enrollments', (SELECT coalesce(jsonb_agg(jsonb_build_object('memberId', e.member_id, 'tierId', e.tier_id)
+      ORDER BY e.member_id), '[]'::jsonb) FROM cohort_commitment_enrollments e WHERE e.cohort_id = c.id)
+  );
+END
 $body$;
 
 CREATE OR REPLACE FUNCTION public_status(c cohorts)
