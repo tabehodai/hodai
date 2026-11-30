@@ -72,11 +72,12 @@ use the same persistent caps and windows. The current worker provisions the
 existing funded offer only.
 
 The database owner can call `settled_commitment_candidate(owner, cohort_id,
-plan_id)` after signup closes in a Read Committed transaction. The function
+plan_id)` after signup closes in a short Read Committed transaction. The function
 waits for any signup already holding the cohort row lock, then returns the
 exact versioned `plan` and its `enrollments` as stable friend and tier IDs,
-along with the owner and request ID. It returns null for an open or mismatched
-plan. The portal and worker roles cannot execute it. The candidate contains no
+along with the owner and request ID. End the transaction before reviewing
+the export so portal requests can acquire the row lock. It returns null for
+an open or mismatched plan or a different isolation level. The portal and worker roles cannot execute it. The candidate contains no
 email addresses, credentials, funding, or runner approval.
 
 ## Stripe test seats

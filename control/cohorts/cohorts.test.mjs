@@ -344,6 +344,10 @@ test("authored tiers enroll more than 50 friends and serialize each last spot", 
   assert.equal(await exportCandidate("owner", "other-owner"), null);
   assert.equal(await exportCandidate("owner", owner, randomUUID()), null);
   const candidate = await exportCandidate();
+  assert.equal(await query(null, `BEGIN ISOLATION LEVEL REPEATABLE READ;
+    SET ROLE tabehodai_cohort_owner;
+    ${call("settled_commitment_candidate", owner, id, planId)};
+    ROLLBACK`), "");
   const expectedPolicy = { ...published.commitmentPlan };
   delete expectedPolicy.status;
   expectedPolicy.tiers = expectedPolicy.tiers.map(
