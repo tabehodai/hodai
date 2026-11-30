@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
-import type { Cohort, Invite, Member, Offering, TestCheckoutPrice } from "../../../lib/cohort-pilot";
+import type { Cohort, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
 import {
   inviteToken,
   issueMemberSeed,
@@ -91,15 +91,15 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   const { ownerId: owner, handle, account: recruitingOnly } = organizer;
 
   if (body.action === "organizer") {
-    const [offerings, cohorts, testCheckoutPrices] = await Promise.all([
+    const [offerings, cohorts, testCheckoutQuotes] = await Promise.all([
       cohortQuery<Offering[]>(recruitingOnly ? "recruiting_offerings()" : "offerings()"),
       cohortQuery<PrivateCohort[]>("list_cohorts($1::text)", [owner]),
-      stripeTestConfig() ? cohortQuery<Record<number, TestCheckoutPrice>>("stripe_test_offers()") : undefined,
+      stripeTestConfig() ? cohortQuery<TestCheckoutQuotes>("stripe_test_quotes()") : undefined,
     ]);
-    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink), testCheckoutPrices });
+    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink), testCheckoutQuotes });
   }
 
-  const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency, checkoutMode } = body;
+  const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency, checkoutMode, testQuoteId } = body;
   if (ownerId !== owner) return fail("The signed-in organizer changed. Refresh status before creating a cohort.", 409);
   if (typeof cohortId !== "string" || !UUID.test(cohortId) ||
       typeof model !== "string" || !/^[a-zA-Z0-9_.:/-]{1,128}$/.test(model) ||
@@ -107,13 +107,20 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
     return fail("Choose an offered model, duration, seat count, and concurrency.", 400);
   }
   if (checkoutMode !== undefined && checkoutMode !== "stripe-test") return fail("Choose an available seat payment option.", 400);
-  if (checkoutMode === "stripe-test" && !stripeTestConfig()) return fail("Stripe test checkout is unavailable.", 404);
+  const testCheckout = checkoutMode === "stripe-test";
+  if (testCheckout) {
+    if (!stripeTestConfig()) return fail("Stripe test checkout is unavailable.", 404);
+    if (typeof testQuoteId !== "string" || !/^[0-9a-f]{64}$/.test(testQuoteId)) {
+      return fail("Refresh status to review the current test price.", 412);
+    }
+  }
 
-  const createFunction = checkoutMode === "stripe-test" ? "create_stripe_test_cohort"
+  const createFunction = testCheckout ? "create_stripe_test_cohort"
     : recruitingOnly ? "create_recruiting_cohort" : "create_cohort";
   const created = await cohortQuery<PrivateCohort>(
-    `${createFunction}($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)`,
-    [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId))],
+    `${createFunction}($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text${testCheckout ? ", $8::text" : ""})`,
+    [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId)),
+      ...(testCheckout ? [testQuoteId] : [])],
   );
   return reply(shareLink(created), 201);
 }
@@ -268,6 +275,7 @@ export async function POST(request: NextRequest) {
       case "TH404": return fail("This pilot link is unavailable.", 404);
       case "TH409": return fail("This cohort cannot accept that request. Refresh the status and try again.", 409);
       case "TH410": return fail("This pilot link has expired or the cohort is closed.", 410);
+      case "TH412": return fail("The test price changed or expired. Refresh status to review the current price.", 412);
       case "TH422": return fail("This model, duration, or limit is no longer available. Refresh the cohort options.", 422);
       case "23505": return fail("This request conflicts with an existing cohort or signup.", 409);
       default: return fail("The pilot is temporarily unavailable. Try again shortly.", 503);

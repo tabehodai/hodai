@@ -88,10 +88,28 @@ CREATE TABLE IF NOT EXISTS members (
   UNIQUE (cohort_id, id)
 );
 
+-- Retain the former input table for existing installations and release rollback.
 CREATE TABLE IF NOT EXISTS stripe_test_prices (
   duration_seconds integer PRIMARY KEY CHECK (duration_seconds BETWEEN 1 AND 2592000),
   currency text NOT NULL CHECK (currency IN ('usd', 'eur', 'gbp')),
   amount_minor integer NOT NULL CHECK (amount_minor BETWEEN 50 AND 99999999)
+);
+
+CREATE TABLE IF NOT EXISTS stripe_test_runpod_quotes (
+  model text NOT NULL CHECK (model COLLATE "C" ~ '^[a-zA-Z0-9_.:/-]{1,128}$'),
+  duration_seconds integer NOT NULL CHECK (duration_seconds BETWEEN 1 AND 2592000),
+  gpu_model text NOT NULL CHECK (length(btrim(gpu_model)) BETWEEN 1 AND 120),
+  gpu_count integer NOT NULL CHECK (gpu_count > 0),
+  startup_seconds integer NOT NULL CHECK (startup_seconds BETWEEN 0 AND 2592000),
+  teardown_seconds integer NOT NULL CHECK (teardown_seconds BETWEEN 0 AND 2592000),
+  runpod_total_micros bigint NOT NULL CHECK (runpod_total_micros BETWEEN 1 AND 9999999999999),
+  source text NOT NULL CHECK (length(btrim(source)) BETWEEN 1 AND 500),
+  quoted_at timestamptz NOT NULL CHECK (isfinite(quoted_at)),
+  expires_at timestamptz NOT NULL CHECK (isfinite(expires_at) AND expires_at > quoted_at),
+  markup_bps integer NOT NULL CHECK (markup_bps >= 0),
+  stripe_fee_bps integer NOT NULL CHECK (stripe_fee_bps BETWEEN 0 AND 9999),
+  stripe_fee_fixed_minor integer NOT NULL CHECK (stripe_fee_fixed_minor >= 0),
+  PRIMARY KEY (model, duration_seconds)
 );
 
 -- Snapshot the selected offer so a price change only affects new cohorts.
@@ -100,6 +118,8 @@ CREATE TABLE IF NOT EXISTS stripe_test_cohorts (
   currency text NOT NULL CHECK (currency IN ('usd', 'eur', 'gbp')),
   amount_minor integer NOT NULL CHECK (amount_minor BETWEEN 50 AND 99999999)
 );
+ALTER TABLE stripe_test_cohorts ADD COLUMN IF NOT EXISTS quote jsonb
+  CHECK (quote IS NULL OR currency = 'usd');
 
 CREATE TABLE IF NOT EXISTS jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -345,15 +365,6 @@ GRANT EXECUTE ON FUNCTION
   settle_stripe_test_checkout(uuid, uuid, uuid, text, integer, text, text, text)
 TO tabehodai_cohort_web;
 
-CREATE OR REPLACE FUNCTION stripe_test_offers()
-RETURNS jsonb LANGUAGE sql SECURITY DEFINER
-SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$
-  SELECT coalesce(jsonb_object_agg(duration_seconds, jsonb_build_object(
-    'currency', currency, 'amountMinor', amount_minor
-  )), '{}'::jsonb) FROM stripe_test_prices
-$body$;
-
 CREATE OR REPLACE FUNCTION stripe_test_member_status(uuid)
 RETURNS text LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -404,7 +415,10 @@ AS $body$
        ORDER BY j.hold_at LIMIT 1),
       c.failure_code
     )
-  )
+  ) || coalesce((
+    SELECT jsonb_build_object('testQuote', p.quote)
+    FROM stripe_test_cohorts p WHERE p.cohort_id = c.id AND p.quote IS NOT NULL
+  ), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION receipt_status(c cohorts, m members)
@@ -436,6 +450,71 @@ AS $body$
   -- These are the documented pilot terms for planning a cohort before funding.
   SELECT true, 'swift-flash-next-cohort', ARRAY[3600], 4, 4, 86400
   WHERE $1 AND NOT EXISTS (SELECT FROM offer)
+$body$;
+
+CREATE OR REPLACE FUNCTION stripe_test_quote(offer_model text, duration integer, seats integer, as_of timestamptz)
+RETURNS jsonb LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+SET timezone = 'UTC'
+AS $body$
+DECLARE
+  q stripe_test_runpod_quotes%ROWTYPE;
+  divisor numeric := seats * 10000::numeric * 10000;
+  net_minor numeric;
+  gross_minor numeric;
+  fee_minor numeric;
+  price jsonb;
+BEGIN
+  SELECT * INTO q FROM stripe_test_runpod_quotes
+  WHERE model = offer_model AND duration_seconds = duration
+    AND quoted_at <= as_of AND as_of < expires_at;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  -- Round up the marked-up share only after splitting among all paying seats.
+  net_minor := div(q.runpod_total_micros * (10000::numeric + q.markup_bps) + divisor - 1, divisor);
+  -- Invert the half-up fee rounding to find the smallest whole-cent gross amount.
+  gross_minor := div((net_minor + q.stripe_fee_fixed_minor - 1) * 10000 + 5000, 10000 - q.stripe_fee_bps) + 1;
+  IF gross_minor NOT BETWEEN 50 AND 99999999 THEN
+    RETURN NULL;
+  END IF;
+  fee_minor := div(gross_minor * q.stripe_fee_bps + 5000, 10000) + q.stripe_fee_fixed_minor;
+  price := jsonb_build_object(
+    'model', q.model, 'durationSeconds', q.duration_seconds, 'seatCount', seats,
+    'gpuModel', q.gpu_model, 'gpuCount', q.gpu_count,
+    'startupSeconds', q.startup_seconds, 'teardownSeconds', q.teardown_seconds,
+    'billableSeconds', q.duration_seconds + q.startup_seconds + q.teardown_seconds,
+    'runpodTotalMicros', q.runpod_total_micros, 'source', q.source,
+    'quotedAt', q.quoted_at, 'expiresAt', q.expires_at, 'markupBps', q.markup_bps,
+    'stripeFeeBps', q.stripe_fee_bps, 'stripeFeeFixedMinor', q.stripe_fee_fixed_minor,
+    'stripeFeeMinor', fee_minor, 'currency', 'usd', 'amountMinor', gross_minor
+  );
+  RETURN price || jsonb_build_object('id', encode(sha256(convert_to(price::text, 'UTF8')), 'hex'));
+END
+$body$;
+
+-- Older portals can still serve saved prices during a rollback.
+-- Hide their flat offer so new cohorts always use a current quote.
+CREATE OR REPLACE FUNCTION stripe_test_offers()
+RETURNS jsonb LANGUAGE sql IMMUTABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $body$ SELECT '{}'::jsonb $body$;
+
+CREATE OR REPLACE FUNCTION stripe_test_quotes()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT coalesce(jsonb_object_agg(duration, quotes), '{}'::jsonb)
+  FROM (
+    SELECT duration, jsonb_object_agg(seats, price) AS quotes
+    FROM cohort_offer(true) o
+    CROSS JOIN LATERAL (SELECT DISTINCT unnest(o.duration_options_seconds) AS duration) d
+    CROSS JOIN LATERAL generate_series(1, least(o.max_members, o.max_concurrency)) seats
+    CROSS JOIN LATERAL (SELECT stripe_test_quote(o.model, duration, seats, statement_timestamp()) AS price) q
+    WHERE o.join_window_seconds >= 60 * 60 AND q.price IS NOT NULL
+    GROUP BY duration
+  ) offers
 $body$;
 
 CREATE OR REPLACE FUNCTION offering_options(boolean)
@@ -474,13 +553,13 @@ AS $body$
   FROM cohorts c WHERE c.owner_id = $1
 $body$;
 
-CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean)
+CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean, text)
 RETURNS jsonb LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
 DECLARE
   supported offer%ROWTYPE;
-  price stripe_test_prices%ROWTYPE;
+  price jsonb;
   c cohorts%ROWTYPE;
   created timestamptz := clock_timestamp();
 BEGIN
@@ -488,12 +567,16 @@ BEGIN
      OR $2 IS NULL OR NOT valid_hash($7) THEN
     RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid cohort identity';
   END IF;
+  IF $9 AND NOT valid_hash($10) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH412', MESSAGE = 'A current Stripe test price is required';
+  END IF;
   SELECT * INTO c FROM cohorts WHERE id = $2;
   IF FOUND THEN
     IF (c.owner_id, c.model, c.duration_seconds, c.member_count,
         c.concurrency, c.invite_hash, c.funding_approved)
        IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8)
-       AND EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) = $9 THEN
+       AND (SELECT coalesce(quote->>'id', '') FROM stripe_test_cohorts WHERE cohort_id = c.id)
+           IS NOT DISTINCT FROM $10 THEN
       RETURN private_status(c);
     END IF;
     RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
@@ -508,9 +591,9 @@ BEGIN
   END IF;
 
   IF $9 THEN
-    SELECT * INTO price FROM stripe_test_prices WHERE duration_seconds = $4;
-    IF NOT FOUND OR supported.join_window_seconds < 60 * 60 THEN
-      RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Unavailable Stripe test checkout offer';
+    price := stripe_test_quote($3, $4, $5, clock_timestamp());
+    IF supported.join_window_seconds < 60 * 60 OR price->>'id' IS DISTINCT FROM $10 THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH412', MESSAGE = 'Unavailable Stripe test price';
     END IF;
   END IF;
 
@@ -524,11 +607,13 @@ BEGIN
     IF NOT FOUND OR (c.owner_id, c.model, c.duration_seconds, c.member_count,
                      c.concurrency, c.invite_hash, c.funding_approved)
        IS DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8)
-       OR EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) <> $9 THEN
+       OR (SELECT coalesce(quote->>'id', '') FROM stripe_test_cohorts WHERE cohort_id = c.id)
+           IS DISTINCT FROM $10 THEN
       RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
     END IF;
   ELSIF $9 THEN
-    INSERT INTO stripe_test_cohorts VALUES (c.id, price.currency, price.amount_minor);
+    INSERT INTO stripe_test_cohorts (cohort_id, currency, amount_minor, quote)
+    VALUES (c.id, 'usd', (price->>'amountMinor')::integer, price);
   END IF;
   RETURN private_status(c);
 END
@@ -537,19 +622,21 @@ $body$;
 CREATE OR REPLACE FUNCTION create_cohort(text, uuid, text, integer, integer, integer, text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, true, false) $body$;
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, true, false, NULL) $body$;
 
 CREATE OR REPLACE FUNCTION create_recruiting_cohort(text, uuid, text, integer, integer, integer, text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, false) $body$;
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, false, NULL) $body$;
 
-CREATE OR REPLACE FUNCTION create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text)
+CREATE OR REPLACE FUNCTION create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text, text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, true) $body$;
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, true, $8) $body$;
 
 DROP FUNCTION IF EXISTS insert_cohort(text, uuid, text, integer, integer, integer, text, boolean);
+DROP FUNCTION IF EXISTS create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text);
+DROP FUNCTION IF EXISTS insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean);
 
 CREATE OR REPLACE FUNCTION invite_status(text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
@@ -1040,7 +1127,7 @@ GRANT EXECUTE ON FUNCTION
   offerings(), recruiting_offerings(), list_cohorts(text), cohort_status(text, uuid),
   create_cohort(text, uuid, text, integer, integer, integer, text),
   create_recruiting_cohort(text, uuid, text, integer, integer, integer, text),
-  stripe_test_offers(), create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text),
+  stripe_test_offers(), stripe_test_quotes(), create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text, text),
   invite_status(text), join_cohort(text, text, text), member_status(text),
   confirm_contact(text), redeem_claim(text)
 TO tabehodai_cohort_web;
