@@ -4,47 +4,327 @@
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="color-scheme" content="dark" />
-        <meta name="theme-color" content="#121313" />
+        <meta name="theme-color" content="#071009" />
         <meta
             name="description"
-            content="Share a GPU with friends and use one AI model together for a fixed time."
+            content="Pool money with your friends, rent a node, and serve an open-weight coding model on it."
         />
         <title>Tabehodai</title>
         <link rel="stylesheet" href="/site.css" />
     </head>
     <body>
         <header class="frame site-header">
-            <span class="wordmark">
-                <span class="brand-mark" aria-hidden="true"></span>
-                tabehodai
-            </span>
+            <p class="wordmark">
+                <strong>tabehod.ai</strong>
+                <span aria-hidden="true">/</span>
+                <span lang="ja">食べ放題</span>
+                <span aria-hidden="true">/</span>
+                <span>all you can eat</span>
+            </p>
         </header>
-        <main class="frame hero">
-            <div class="hero-copy">
-                <h1>Share a GPU <em>with friends.</em></h1>
+        <main class="frame">
+            <section class="hero" aria-labelledby="project-heading">
+                <div class="hero-copy">
+                    <p class="premise">The original idea</p>
+                    <h1 id="project-heading">Unmetered agentic coding for you and 50 friends.</h1>
+                    <p class="aside">(I need more friends.)</p>
+                    <p class="pitch">
+                        Pool money with your friends, rent a node, and serve an
+                        open-weight coding model on it.
+                    </p>
+                    <a class="sign-in" href="/login">
+                        Sign in <span aria-hidden="true">→</span>
+                    </a>
+                    <p class="availability">
+                        Use one AI model together for a fixed time. Share a link
+                        to invite friends. Tabehodai emails your group when the
+                        model is ready.
+                    </p>
+                </div>
+                <div class="diagram" aria-hidden="true">
+                    <div class="diagram-orbit"></div>
+                    <div class="diagram-wires">
+                        <span class="diagram-node top"></span>
+                        <span class="diagram-node right"></span>
+                        <span class="diagram-node bottom"></span>
+                        <span class="diagram-node left"></span>
+                    </div>
+                    <div class="diagram-chip">
+                        <span class="diagram-signal"></span>
+                    </div>
+                </div>
+            </section>
+
+            <div class="motivation">
                 <p>
-                    Use one AI model together for a fixed time. Share a link to
-                    invite friends. Tabehodai emails your group when the model
-                    is ready.
+                    Target members (me and my friends) have several $200/month
+                    subscriptions and have to juggle them between 5h and 7d
+                    limits. Ain't nobody got time for that.
                 </p>
-                <a class="sign-in" href="/login">
-                    Sign in <span aria-hidden="true">→</span>
-                </a>
+                <p>
+                    It isn't totally about saving money. It's about unmetered
+                    usage.
+                </p>
             </div>
-            <div class="diagram" aria-hidden="true">
-                <div class="diagram-orbit"></div>
-                <div class="diagram-wires">
-                    <span class="diagram-node top"></span>
-                    <span class="diagram-node right"></span>
-                    <span class="diagram-node bottom"></span>
-                    <span class="diagram-node left"></span>
+
+            <details class="capacity-notes">
+                <summary>
+                    <strong>Original capacity notes</strong>
+                    <time datetime="2026-08-23">August 23, 2026</time>
+                </summary>
+                <p>These notes record the early design, estimates, and open questions.</p>
+                <p>
+                    Each member gets an API key with a minimum guaranteed number
+                    of concurrent sessions and an encrypted prefix cache.
+                </p>
+            <section>
+                <h2>Models</h2>
+                <div
+                    class="table-wrap"
+                    role="region"
+                    tabindex="0"
+                    aria-label="Model estimates"
+                >
+                    <table>
+                        <tr>
+                            <th scope="col">Model</th>
+                            <th scope="col">Shape</th>
+                            <th scope="col">Hardware</th>
+                            <th class="n" scope="col">Seat / month</th>
+                        </tr>
+                        <tr>
+                            <td>Kimi K3</td>
+                            <td>2.8T MoE, 104B active, 1M context, MXFP4</td>
+                            <td>1 x 8xB300 (2.3 TB HBM)</td>
+                            <td class="n">$1,000</td>
+                        </tr>
+                        <tr>
+                            <td>Qwen3.8-27B</td>
+                            <td>27B dense, 262k context, FP8, Apache 2.0</td>
+                            <td>1-2 x H200 or B200</td>
+                            <td class="n">$100</td>
+                        </tr>
+                    </table>
                 </div>
-                <div class="diagram-chip">
-                    <span class="brand-mark"></span>
+                <p>
+                    K3 is the planner tier. Qwen3.8-27B is the worker tier. Want
+                    another model? Send me a PR to add whatever you (and your
+                    friends) want. Or fork the repo and start your own cohort.
+                </p>
+            </section>
+
+            <section>
+                <h2>"It costs how much?"</h2>
+                <p>
+                    The 1.56 TB K3 checkpoint fits on one commodity node tier.
+                    An 8xB200 node has 1.5 TB of HBM and does not fit. Hopper
+                    nodes fit across four machines but lack native MXFP4 and run
+                    dequantization-bound (16xH200 measured at 16.8 tok/s single
+                    stream).
+                </p>
+                <div
+                    class="table-wrap"
+                    role="region"
+                    tabindex="0"
+                    aria-label="Monthly hardware estimates"
+                >
+                    <table>
+                        <tr>
+                            <th scope="col">Option</th>
+                            <th scope="col">Nodes</th>
+                            <th scope="col">HBM</th>
+                            <th scope="col">Headroom after weights</th>
+                            <th class="n" scope="col">Spot / month</th>
+                        </tr>
+                        <tr>
+                            <td>8xB300</td>
+                            <td>1</td>
+                            <td>2.3 TB</td>
+                            <td>~740 GB</td>
+                            <td class="n">~$34k</td>
+                        </tr>
+                        <tr>
+                            <td>16xB200</td>
+                            <td>2</td>
+                            <td>3.1 TB</td>
+                            <td>~1.5 TB</td>
+                            <td class="n">~$62k</td>
+                        </tr>
+                        <tr>
+                            <td>32xH100</td>
+                            <td>4</td>
+                            <td>2.6 TB</td>
+                            <td>n/a</td>
+                            <td class="n">~$68k</td>
+                        </tr>
+                        <tr>
+                            <td>32xH200</td>
+                            <td>4</td>
+                            <td>4.5 TB</td>
+                            <td>n/a</td>
+                            <td class="n">~$77k</td>
+                        </tr>
+                    </table>
                 </div>
-            </div>
+                <pre
+                    class="math"
+                ><b>node</b>     8xB300 secure, $7.89/GPU-hr x 8 x 730 h  = $46.1k/mo
+<b>seats</b>    50 x $1,000                              = $50.0k/mo
+<b>fees</b>     Stripe                                   ~ $1.5k/mo
+<b>margin</b>   $50.0k - $46.1k - $1.5k                  ~ $2.4k/mo</pre>
+                <p class="note">
+                    Spot pricing (~$34k) leaves real margin for operating costs
+                    and overhead (cluster spin-up time). Secure on-demand
+                    pricing leaves almost none. The gap closes by pricing at
+                    $1,200, growing the cohort to 60, or landing a reserved
+                    rate.
+                </p>
+            </section>
+
+            <section>
+                <h2>Per seat</h2>
+                <p>
+                    Decode on K3 is bound by memory bandwidth. Past a batch of
+                    about 60, every step touches nearly all 896 experts, so step
+                    cost stops growing with batch size.
+                </p>
+                <pre
+                    class="math"
+                ><b>step floor</b>   ~1.5 TB weights / ~64 TB/s HBM        ~ 25 ms
+<b>per stream</b>   1 / 25 ms                              ~ 30-40 tok/s
+<b>aggregate</b>    2,000 tok/GPU-s x 8 GPUs (vLLM Pareto) ~ 16k tok/s
+<b>per month</b>    16k tok/s x 2.6M s                     ~ 42B output tok
+<b>per seat</b>     42B / 50                               ~ 840M output tok
+<b>list value</b>   840M x $15/MTok                        > $12k</pre>
+                <p>We are constrained by concurrency, not memory.</p>
+            </section>
+
+            <section>
+                <h2>Heavy user consumption</h2>
+                <pre
+                    class="math"
+                ><b>one agent-hour</b>   30 tok/s x 50% duty x 3,600 s     ~ 54k output tok
+                 20:1 input mix                    ~ 1.1M input tok
+                 at 90% cache hit                  ~ $1.40
+                 at 70% cache hit                  ~ $2.30
+<b>one engineer</b>     6-10 agents x 6-8 h x 22 days     ~ 800-1,750 agent-h
+                 x $1.40-2.30                      ~ $1.1k-4k/mo
+<b>fifty of them</b>    50 x 54k x 800-1,750 agent-h      ~ 2-7.5B output tok/mo
+                 against ~42B node capacity        ~ 5-18% utilization</pre>
+            </section>
+
+            <section>
+                <h2>Five guaranteed slots</h2>
+                <p>
+                    Most agent wall-clock is tool execution. (You are unit
+                    testing, right?) An agent that is running tests or reading
+                    files holds a session slot but no decode step. Measured duty
+                    is about 30%.
+                </p>
+                <pre
+                    class="math"
+                ><b>knee</b>        aggregate stops scaling at          ~ 200-300 active streams (guess)
+<b>slots</b>       300 streams / 30% duty              ~ 900 open sessions
+<b>per member</b>  900 / 50, with headroom             = 5 published, queue behind
+<b>agents</b>      5 slots / 30% duty                  ~ 8-10 agents kept busy</pre>
+                <p>
+                    Felt latency is time-to-first-token after each tool result,
+                    so the prefix-cache hit rate is the user experience. Rate
+                    limits are per key: a slot semaphore plus a prompt-token
+                    rate, so one member's burst does not evict everyone else's
+                    cache.
+                </p>
+            </section>
+
+            <section>
+                <h2>KV pool bottleneck</h2>
+                <p>
+                    K3 has 93 layers. 69 are linear attention (KDA) with a fixed
+                    ~54 MB state per request and no per-token cache. 24 are
+                    gated MLA with per-token KV. From a 16xH200 report (7.95 GB
+                    pool holding 308,608 tokens):
+                </p>
+                <pre
+                    class="math"
+                ><b>MLA KV</b>       7.95 GB / 308,608 tok                ~ 26 KB/token
+<b>pool</b>         ~740 GB headroom, ~500 GB for KV     ~ 19M resident tokens
+<b>700k session</b> 700k x 26 KB                         ~ 18 GB
+<b>eviction</b>     18 GB over PCIe Gen5 at 50-60 GB/s   ~ 0.3 s to host RAM
+<b>cache miss</b>   whole-node prefill of 700k tokens    ~ 30-90 s</pre>
+                <p>
+                    Resident long contexts are cheap. Evicted ones are ruinous.
+                    So the KV tier writes through to host RAM (8xB300 nodes
+                    carry 2-4 TB) and eviction becomes a storage event, not a
+                    recompute.
+                </p>
+                <p class="caveat">
+                    The 19M figure holds only with data-parallel attention plus
+                    expert parallelism. Tensor-parallel attention replicates MLA
+                    KV across 8 ranks and divides the pool by 8. Three known
+                    inconsistencies remain in the v1 model: 5 slots x 128k
+                    exceeds a 380k per-member budget; a 500 x 48k sweep needs
+                    24M tokens against the 19M pool; the KV size was derived
+                    from BF16 and serving is FP8.
+                </p>
+            </section>
+
+            <section>
+                <h2>$100 tier</h2>
+                <p>
+                    Qwen3.8-27B is dense, so decode reads the whole ~27 GB of
+                    FP8 weights every step. One H200 has ~4.8 TB/s.
+                </p>
+                <pre
+                    class="math"
+                ><b>step floor</b>   27 GB / 4.8 TB/s                     ~ 6 ms
+<b>aggregate</b>    batched, conservative                ~ 3-6k output tok/s per GPU
+<b>worker demand</b> 75% of agent-hours, ~30% duty      ~ 1-2.7B output tok/mo
+<b>hardware</b>     1-2 x H200 or B200                   ~ $3-6k/mo
+<b>seats</b>        50 x $100                            = $5k/mo</pre>
+                <p>
+                    In the planner/worker split, the 27B does 75% of agent-hours
+                    and K3 (or hosted Qwen3.8-Max at $2/$0.25/$6) does the 25%
+                    that needs a bigger model.
+                </p>
+                <p class="caveat">
+                    The vendor claims 27B beats Qwen3.7-Plus on real-world
+                    coding. No SWE-bench table has been published. It is being
+                    tested against qwen3.6-27b on real delegated briefs before
+                    any routing changes.
+                </p>
+            </section>
+
+            <section>
+                <h2>Encrypted per-key cache</h2>
+                <p>
+                    Prefix-cache hashes are salted per tenant, so one member's
+                    cached prompt cannot be hit or timing-probed by another
+                    member's request. Disk-tier KV blobs are encrypted under a
+                    key derived from the member's API key. Revoke the key and
+                    the blobs are unreadable. Pre-load your codebase once and
+                    reuse it across sessions.
+                </p>
+                <p class="note">
+                    This protects members from each other. Analytics record
+                    counts, token totals, latency, and cache-hit ratio.
+                </p>
+            </section>
+
+            <section>
+                <h2>TBD</h2>
+                <p>
+                    The real reserved price for an 8xB300 node. Aggregate
+                    tokens/second at 200-500 concurrent requests on Blackwell.
+                    KDA-state offload under load. Contention under many
+                    simultaneous evictions. Currently planning a concurrency
+                    sweep at 50, 100, 200, 300, and 500, and the published slot
+                    count is that cap divided by 50.
+                </p>
+            </section>
+            </details>
         </main>
         <footer class="frame site-footer">
+            <p>The source and the infrastructure code are public. Apache-2.0.</p>
             <a href="https://github.com/tabehodai/hodai">Source code</a>
         </footer>
     </body>

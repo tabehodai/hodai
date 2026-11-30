@@ -286,6 +286,19 @@ test("private claims and confirmations are member-bound and stable across mail r
   assert.equal(mailAttempts.some(({ text }) => text.includes("sk-key-for-")), false);
 });
 
+test("mail issued on the legacy host keeps the rollback-compatible paths", async () => {
+  const { worker, events, setJob } = fixture({
+    config: { portalOrigin: "https://pilot.tabehod.ai" },
+    job: { kind: "confirm", validUntil: iso(180), members: [members[0]] },
+  });
+  assert.equal((await worker.runOnce()).outcome, "sent");
+  setJob({ kind: "notify", id: "notify" });
+  assert.equal((await worker.runOnce()).outcome, "sent");
+  const messages = events.filter(([type]) => type === "email").map(([, message]) => message.text);
+  assert.match(messages[0], /https:\/\/pilot\.tabehod\.ai\/pilot\/confirm#confirm=/);
+  assert.match(messages[1], /https:\/\/pilot\.tabehod\.ai\/pilot\/access#claim=/);
+});
+
 test("expired notices leave no receipt claiming delivery", async () => {
   const { worker, events } = fixture({
     job: { kind: "notify", validUntil: iso(-1), members: [members[0]] },

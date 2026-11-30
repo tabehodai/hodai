@@ -3,10 +3,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 
+import { cohortLinkPrefix } from "../../../../control/cohorts/link-paths.mjs";
 import type { Claim, Invite, Member } from "../../lib/cohort-pilot";
 import { CohortFacts, CopyValue, Intro, MemberView, canJoin, pilotAction, problem, useLinkToken } from "./pilot-client";
 
 type Signup = { invite: Invite; hasSignup: boolean };
+
+function signupStatusPath(cohortId: string) {
+  return cohortLinkPrefix(window.location.origin) + "/status/" + cohortId;
+}
 
 export function JoinPilot() {
   const link = useLinkToken("invite");
@@ -42,7 +47,7 @@ function SignupLink({ token }: { token?: string | null }) {
     setError("");
     try {
       const member = await pilotAction<Member>("join", { token, email: fields.get("email") });
-      window.location.assign("/status/" + member.cohortId);
+      window.location.assign(signupStatusPath(member.cohortId));
     } catch (cause) {
       setError(problem(cause));
     } finally {
@@ -54,7 +59,7 @@ function SignupLink({ token }: { token?: string | null }) {
   return (
     <>
       <Intro title="Join a pilot cohort">
-        {signup && open && !signup.hasSignup && "Use your email to confirm a seat."}
+        {signup && open && !signup.hasSignup && "Want in? Confirm your email to claim a seat."}
       </Intro>
       {token === null && <p className="panel pilot-card">Reopen the signup link from your organizer.</p>}
       {token !== null && loading && <p role="status">Loading your signup link…</p>}
@@ -72,7 +77,7 @@ function SignupLink({ token }: { token?: string | null }) {
           </section>
           {signup.hasSignup ? (
             <section className="panel" aria-label="Your signup">
-              <a className="pilot-button" href={"/status/" + signup.invite.id}>View signup status</a>
+              <a className="pilot-button" href={signupStatusPath(signup.invite.id)}>View signup status</a>
             </section>
           ) : open ? (
             <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={join} aria-busy={saving}>

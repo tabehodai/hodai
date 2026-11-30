@@ -29,7 +29,7 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
 
   return (
     <div className="narrow-view">
-      <Intro title="Sign in">Create a pilot cohort or check its status.</Intro>
+      <Intro title="Sign in">Organize a pilot for your friends or check who’s confirmed a seat.</Intro>
       <form method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={signIn} aria-busy={saving}>
         <div className="pilot-field">
           <label htmlFor="organizer-id">Organizer ID</label>
@@ -143,7 +143,7 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
-          <h2 id="pilot-members-heading">Signups</h2>
+          <h2 id="pilot-members-heading">Who’s coming?</h2>
           <table className="pilot-members">
             <thead><tr><th scope="col">Email address</th><th scope="col">Confirmation</th></tr></thead>
             <tbody>

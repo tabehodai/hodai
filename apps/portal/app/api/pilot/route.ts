@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
+import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import type { Cohort, Invite, Member, Offering } from "../../../lib/cohort-pilot";
 import {
   authenticateOrganizer,
@@ -75,7 +76,8 @@ async function input(request: Request): Promise<Record<string, unknown> | null> 
 }
 
 function shareLink(cohort: PrivateCohort): Cohort {
-  return { ...cohort, inviteUrl: pilotOrigin() + "/join#invite=" + inviteToken(cohort.id) };
+  const origin = pilotOrigin();
+  return { ...cohort, inviteUrl: origin + cohortLinkPrefix(origin) + "/join#invite=" + inviteToken(cohort.id) };
 }
 
 function boundedInteger(value: unknown) {
