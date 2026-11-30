@@ -12,7 +12,7 @@ import { createGateway, createMail, createRunner } from "../../../control/worker
 import { createWorkerStore } from "../../../control/worker/store.mjs";
 import { createWorker } from "../../../control/worker/worker.mjs";
 import {
-  DECOY_MODEL, MODEL, databaseUrl, psql, scratch, startGateway, startPortal, startSmtp, startUpstream,
+  DECOY_MODEL, MODEL, clickAndReceive, databaseUrl, mailLink, psql, scratch, startGateway, startPortal, startSmtp, startUpstream,
 } from "./cohort-fixtures.mjs";
 
 const DURATION = 3600;
@@ -115,23 +115,6 @@ async function managedGateway(proxy, directory) {
   return { gateway, issued };
 }
 
-function mailLink(smtp, recipient, origin, kind) {
-  const fragmentName = kind === "access" ? "claim" : kind;
-  const prefix = `${origin}/${kind}#${fragmentName}=`;
-  const links = smtp.messages.filter((mail) => mail.recipient === recipient).flatMap(({ text }) => {
-    const separator = text.indexOf("\r\n\r\n");
-    const header = text.slice(0, separator);
-    let body = text.slice(separator + 4);
-    if (/^Content-Transfer-Encoding: quoted-printable$/mi.test(header)) {
-      body = body.replace(/=\r\n/g, "").replace(/=([\dA-F]{2})/g, (_, byte) => String.fromCharCode(parseInt(byte, 16)));
-    }
-    assert.ok(!/sk-[\w-]{20,}/.test(body), "SMTP message contains no API key");
-    return body.split(/\s+/).filter((word) => word.startsWith(prefix));
-  });
-  assert.equal(links.length, 1, `One ${kind} message reaches each address`);
-  return links[0];
-}
-
 function fragment(url) {
   return new URLSearchParams(new URL(url).hash.slice(1)).values().next().value;
 }
@@ -145,15 +128,6 @@ function legacyLink(url) {
 async function fillJoin(page, invite, email) {
   await page.goto(invite);
   await page.getByLabel("Email address").fill(email);
-}
-
-async function clickAndReceive(page, button, expected = 200) {
-  const [response] = await Promise.all([
-    page.waitForResponse((entry) => entry.url().endsWith("/api/pilot") && entry.request().method() === "POST"),
-    page.getByRole("button", { name: button, exact: true }).click(),
-  ]);
-  if (typeof expected === "number") assert.equal(response.status(), expected, `${button} HTTP status`);
-  return response;
 }
 
 async function chat(proxy, key, model = MODEL) {

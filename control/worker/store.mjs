@@ -5,9 +5,9 @@ export function createWorkerStore(pool) {
   }
 
   return {
-    claimJob: (workerId, seconds) => call(
-      "SELECT tabehodai_cohort.claim_job($1, $2) AS result", workerId, seconds,
-    ),
+    claimJob: (workerId, seconds, includeAuthored) => includeAuthored
+      ? call("SELECT tabehodai_cohort.claim_job($1, $2, true) AS result", workerId, seconds)
+      : call("SELECT tabehodai_cohort.claim_job($1, $2) AS result", workerId, seconds),
     renewLease: (id, token, seconds) => call(
       "SELECT tabehodai_cohort.renew_lease($1, $2, $3) AS result", id, token, seconds,
     ),

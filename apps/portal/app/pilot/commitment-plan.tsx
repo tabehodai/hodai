@@ -5,7 +5,7 @@ import { useId, useState, type FormEvent } from "react";
 import { MAX_COMMITMENT_INTEGER, MAX_COMMITMENT_TIERS, type CommitmentPlan, type CommitmentTier } from "../../lib/cohort-commitment";
 import type { Cohort, Member } from "../../lib/cohort-pilot";
 import { WeeklyTime } from "./peak-hours";
-import { canJoin, pilotAction, problem } from "./pilot-client";
+import { canJoin, DateTime, pilotAction, problem } from "./pilot-client";
 
 function ProposedTerms() {
   return <p>These are proposed terms. Service requires approved funding and verified capacity. Caps apply only to requests in flight. Session duration and context limits are separate.</p>;
@@ -73,6 +73,7 @@ export function FriendCommitmentPlan({ member, onUpdate }: { member: Member; onU
   const plan = member.commitmentPlan;
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [confirmationRequested, setConfirmationRequested] = useState(false);
   if (!plan) return null;
   const selected = plan.tiers.find(({ id }) => id === member.selectedCommitmentTierId);
 
@@ -85,6 +86,19 @@ export function FriendCommitmentPlan({ member, onUpdate }: { member: Member; onU
       onUpdate(await pilotAction<Member>("choose-commitment-tier", {
         cohortId: member.cohortId, planId: plan?.planId, tierId: Number(new FormData(event.currentTarget).get("tier")),
       }));
+    } catch (cause) {
+      setError(problem(cause));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function requestConfirmation() {
+    setSaving(true);
+    setError("");
+    try {
+      await pilotAction<{ received: true }>("request-tier-confirmation", { cohortId: member.cohortId });
+      setConfirmationRequested(true);
     } catch (cause) {
       setError(problem(cause));
     } finally {
@@ -107,10 +121,22 @@ export function FriendCommitmentPlan({ member, onUpdate }: { member: Member; onU
   return (
     <section className="panel" aria-label="Your tier request">
       <h2>Your tier request</h2>
-      <p>Request received. Your organizer can confirm whether you have a planning spot.</p>
+      {!member.tierServiceState && <p>Request received. Your organizer can confirm whether you have a planning spot.</p>}
       <h3>{selected.name}</h3>
       <TierTerms tier={selected} plan={plan} />
-      <ProposedTerms />
+      {member.tierServiceState === "active" && member.tierAccessUntil
+        ? <p>Your tier is active until <DateTime value={member.tierAccessUntil} />.</p>
+        : <ProposedTerms />}
+      {member.tierVerificationUntil && Date.parse(member.tierVerificationUntil) > Date.now() && !member.confirmedAt &&
+        (confirmationRequested
+          ? <p role="status">Email request received. Check your inbox for a confirmation link if your organizer has a spot for you.</p>
+          : <div>
+              <p>Opt in to email confirmation for this tier before <DateTime value={member.tierVerificationUntil} />.</p>
+              <button disabled={saving} onClick={() => void requestConfirmation()}>
+                {saving ? "Requesting…" : "Request confirmation email"}
+              </button>
+            </div>)}
+      {error && <p className="error" role="alert">{error}</p>}
     </section>
   );
 }
@@ -151,7 +177,17 @@ export function OrganizerCommitments({ cohort, onUpdate }: { cohort: Cohort; onU
     }
   }
 
-  if (cohort.commitmentPlan) return <PlanSummary plan={cohort.commitmentPlan} />;
+  if (cohort.commitmentPlan) return (
+    <>
+      <PlanSummary plan={cohort.commitmentPlan} />
+      {cohort.tierServiceState && <section className="panel">
+        <h2>Tier service</h2>
+        <p>{cohort.tierServiceState === "verifying" && cohort.tierVerificationUntil
+          ? <>Email confirmation closes <DateTime value={cohort.tierVerificationUntil} />.</>
+          : <>Service is {cohort.tierServiceState}{cohort.tierAccessUntil && <> through <DateTime value={cohort.tierAccessUntil} /></>}.</>}</p>
+      </section>}
+    </>
+  );
   if (!canJoin(cohort)) return null;
   return (
     <section className="panel" aria-label="Author service tiers">

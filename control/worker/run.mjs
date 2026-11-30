@@ -62,6 +62,7 @@ function loadConfig(env, { checkOnly }) {
       owner: settingWithPrefix("OWNER", (value) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value)),
       allowanceId: settingWithPrefix("ALLOWANCE_ID", uuid),
       allowLaunch: launch === "yes",
+      allowAuthoredService: env.TABEHODAI_PILOT_ALLOW_AUTHORED_SERVICE === "yes",
       readinessTimeoutSeconds: integer("READINESS_TIMEOUT_SECONDS", 15, 21_600),
       teardownGraceSeconds: integer("TEARDOWN_GRACE_SECONDS", 1, 3_600),
       maximumHourlyUsd: amount("MAXIMUM_HOURLY_USD"),

@@ -374,6 +374,16 @@ export async function POST(request: NextRequest) {
         }
         return fail("Open the signup status in the browser where you first joined.", 404);
       }
+      case "request-tier-confirmation": {
+        const cohortId = body.cohortId;
+        const seed = memberSeed(request);
+        if (typeof cohortId !== "string" || !UUID.test(cohortId) || !seed) {
+          return fail("This signup is unavailable.", 404);
+        }
+        const received = await cohortQuery<boolean>("request_commitment_confirmation($1::uuid, $2::text)",
+          [cohortId, receiptHash(seed, cohortId)]);
+        return received ? reply({ received }) : fail("Tier confirmation is unavailable or has closed.", 404);
+      }
       case "confirm-contact": {
         const { token } = body;
         if (typeof token !== "string" || !TOKEN.test(token)) return fail("This confirmation link is unavailable.", 404);

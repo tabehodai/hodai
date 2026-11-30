@@ -34,6 +34,7 @@ Call the functions with bound parameters from the server. The portal authenticat
 | `join_cohort(text, text, text, uuid, integer)` | Adds a signup and chosen tier against the exact published plan ID. Enrollment and the remaining-place check use the cohort lock. |
 | `commitment_signup_preview(uuid, text)` | Returns the proposed terms for a signed earlier signup holder who has yet to request a tier. |
 | `choose_commitment_tier(uuid, text, uuid, integer, text)` | Lets an earlier signup choose a tier. Pass cohort ID, receipt hash, plan ID, tier ID and a masked duplicate's invite hash only after verifying the signed signup marker. |
+| `request_commitment_confirmation(uuid, text)` | Accepts a request from the original signup browser once the operator opens confirmation. Sends one link to a friend with an allocated planning spot. The browser receives the same acknowledgment if no link is sent. |
 | `member_status(text)` | Receipt status by receipt hash. |
 | `confirm_contact(text)` | Admits the member by verification hash. Replaying a valid proof returns the same receipt status. An unknown or expired proof returns null. |
 | `redeem_claim(text)` | One-time access by claim hash. Returns `{cohortId, memberId, model, credential}` or null. Decrypt in the same transaction, then commit before returning the key. |
@@ -48,7 +49,7 @@ A missing or inaccessible status returns null. Mutation errors use `TH400` for i
 
 Funded pilot organizers arrange funding outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.
 
-Recruiting cohorts record interest and show the organizer a roster of unverified addresses. The signup generates zero mail or activation jobs. Funding and runner approval are handled separately by the operator. To run a funded cohort, use the existing configured pilot flow.
+Recruiting cohorts record interest and show the organizer a roster of unverified addresses. The signup generates zero mail or activation jobs. The operator handles funding and runner approval separately.
 
 Published recruiting tiers appear in `commitmentPlan` with `schemaVersion: 1`,
 `status: "proposed"` and a generated `planId`. Drafts supply `name`, `spots`,
@@ -68,8 +69,7 @@ the request was allocated, waitlisted, or submitted with a repeated address.
 Tier responses include planning information derived as of the request,
 `plannedConcurrentRequestsNow` and `nextOpeningAt`. Any later approved
 activation must bind the stored `planId` and tier to verified capacity and
-use the same persistent caps and windows. The current worker provisions the
-existing funded offer only.
+use the same persistent caps and windows.
 
 The database owner can call `settled_commitment_candidate(owner, cohort_id,
 plan_id)` after signup closes in a short Read Committed transaction. The function
@@ -79,6 +79,34 @@ along with the owner and request ID. End the transaction before reviewing
 the export so portal requests can acquire the row lock. It returns null for
 an open or mismatched plan or a different isolation level. The portal and worker roles cannot execute it. The candidate contains no
 email addresses, credentials, funding, or runner approval.
+
+## Sponsored authored tiers
+
+The database owner opens opt-in email confirmation with
+`prepare_commitment_service(owner, cohort_id, plan_id, verification_until)`
+after recruiting closes. Confirmation can run for up to 24 hours. Friends
+request a confirmation link in the original signup browser and open that link
+to accept. `verified_commitment_candidate(owner, cohort_id, plan_id)` returns
+the immutable plan and verified allocation IDs once the confirmation period has
+closed. Both operations use short Read Committed transactions.
+
+`approve_commitment_service(owner, cohort_id, approval, access_until,
+sponsor_reference)` records operator-confirmed sponsorship for an already ready
+lease and queues key issuance. The operator supplies the exact approval already
+published by the protected runner authority, including the verified cohort plan
+and roster, lease identity and expiry, and measured manifest and evidence
+digests. The fixed member deadline must fit within the cohort duration and the
+lease margin. The measured concurrency must cover every published spot at its
+higher cap so requests still in flight at a window boundary can finish. The
+sponsor reference is a nonsecret operator record identifier. Stripe sandbox
+payments are ineligible.
+
+`revoke_commitment_service(owner, cohort_id)` disables unredeemed access links
+and schedules revocation of the approved roster's keys. The worker also revokes
+keys at expiry. Repeating these operator calls preserves the original approval,
+deadline and identities. Access links remain single-use. These operator functions
+are available only to the database owner. The worker processes authored service
+jobs only when its authored-service setting is explicitly enabled.
 
 ## Stripe test seats
 
@@ -111,6 +139,7 @@ Use the job ID as the durable identity and supply the current lease token with e
 | Function in `tabehodai_cohort` | Purpose |
 | --- | --- |
 | `claim_job(text, integer)` | Takes worker ID and lease seconds. Returns a job or null. |
+| `claim_job(text, integer, boolean)` | Same claim with explicit opt-in to sponsored authored-tier jobs. A backed job carries `commitment.approval`, `commitment.accessUntil`, and member `tierId` values. |
 | `renew_lease(uuid, uuid, integer)` | Extends a live lease. |
 | `record_verification_hash(uuid, uuid, text)` | Records a stable token hash before sending contact verification. |
 | `record_activation_submission(uuid, uuid, uuid)` | Records submission intent once, along with the runner allowance ID. After this commits, recover the same provider request on retry. |

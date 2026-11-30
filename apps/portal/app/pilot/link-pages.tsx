@@ -226,7 +226,7 @@ function ConfirmationLink({ token }: { token?: string | null }) {
   if (member) return <MemberView member={member} />;
   return (
     <>
-      <Intro title="Confirm your email">Confirm this address to count your seat in the pilot.</Intro>
+      <Intro title="Confirm your email">Confirm this address for your cohort signup.</Intro>
       <section className="panel pilot-card" aria-label="Email confirmation">
         {token === undefined && <p role="status">Opening your confirmation link…</p>}
         {token === null && <p>Reopen the confirmation link from your email.</p>}
