@@ -1,3 +1,5 @@
+import type { FriendPeakPlan, OrganizerPeakPlan, PeakPlan } from "./cohort-peak";
+
 export type CohortState = "open" | "queued" | "starting" | "active" | "ending" | "ended" | "failed";
 
 export type Offering = {
@@ -36,6 +38,7 @@ type CohortFacts = {
   durationSeconds: number;
   memberCount: number;
   concurrency: number;
+  interestLimit?: number;
   state: CohortState;
   fundingApproved?: boolean;
   testCheckout?: TestCheckoutPrice & { paidCount: number };
@@ -45,9 +48,10 @@ type CohortFacts = {
   confirmedCount: number;
 };
 
-export type Invite = CohortFacts & { id: string };
+export type Invite = CohortFacts & { id: string; peakPlan?: PeakPlan };
 
 export type Cohort = Invite & {
+  peakPlan?: OrganizerPeakPlan;
   joinedCount: number;
   members: { id: string; email: string; confirmedAt: string | null; testPaymentState?: TestPaymentState }[];
   inviteUrl: string;
@@ -56,6 +60,7 @@ export type Cohort = Invite & {
 };
 
 export type Member = CohortFacts & {
+  peakPlan?: FriendPeakPlan;
   cohortId: string;
   confirmedAt: string | null;
   claimedAt: string | null;

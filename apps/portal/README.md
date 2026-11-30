@@ -196,9 +196,22 @@ Use the same ID and password to return to the dashboard. The portal stores a
 salted password verifier and assigns each account a permanent cohort owner ID.
 
 Choose a planned model, duration and seat count, then share the signup link.
+Up to 50 friends can register interest for planning. The inference offer
+covers up to four seats, and the pilot operator arranges funding separately.
 The dashboard shows unverified signup addresses while the group recruits.
-The pilot operator arranges funding separately. Recruitment does not send
-mail or start inference access.
+Recruitment does not send mail or start inference access.
+
+Under **Plan peak hours**, publish two to four weekly windows in a named time
+zone. Friends can mark every time that works for them from their signup
+status page until signup closes or you finalize the poll. The dashboard
+shows vote totals for each window. Choose one or two windows to finalize and
+share the group's recurring planning times.
+
+The portal shows each upcoming occurrence in the viewer's local time zone.
+An end time earlier than the start is on the next day. If either time falls
+in a daylight-saving gap, the portal skips that week. If a time occurs twice,
+the portal uses the later occurrence. Chosen times are for planning. Access
+requires funded seats and available capacity.
 
 ### Run a funded cohort
 

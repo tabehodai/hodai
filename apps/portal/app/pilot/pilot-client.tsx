@@ -135,6 +135,7 @@ export function CohortFacts({ cohort, progress }: {
       <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
         ? `${checkout.paidCount} of ${cohort.memberCount} test payments recorded`
         : recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
+      {cohort.interestLimit !== undefined && <div><dt>Planning signup limit</dt><dd>{cohort.interestLimit}</dd></div>}
       {recruiting && progress?.interestCount !== undefined && (
         <div><dt>Interest signups</dt><dd>{progress.interestCount}</dd></div>
       )}

@@ -150,3 +150,22 @@ export function submittedSignup(request: NextRequest, cohortId: string, seed: st
   const cookie = request.cookies.get(cookieSettings("signup-" + cohortId).name)?.value ?? "";
   return TOKEN.test(cookie) && timingSafeEqual(Buffer.from(cookie, "base64url"), signupSignature(cohortId, seed));
 }
+
+function preferencesSignature(cohortId: string, seed: string, choices: string) {
+  return createHmac("sha256", sessionKey()).update(`signup-peaks.${cohortId}.${seed}.${choices}`).digest();
+}
+
+export function setSignupPreferences(response: NextResponse, cohortId: string, seed: string, preferences: number[]) {
+  const choices = preferences.join("");
+  const signature = preferencesSignature(cohortId, seed, choices).toString("base64url");
+  response.cookies.set({ ...cookieSettings("signup-peaks-" + cohortId), value: signature + "." + choices, maxAge: RECEIPT_AGE });
+}
+
+export function signupPreferences(request: NextRequest, cohortId: string, seed: string): number[] {
+  const cookie = request.cookies.get(cookieSettings("signup-peaks-" + cohortId).name)?.value ?? "";
+  if (cookie.length > 48) return [];
+  const [signature, choices, extra] = cookie.split(".");
+  if (extra !== undefined || !TOKEN.test(signature) || !choices || !/^[1-4]{1,4}$/.test(choices) ||
+      !timingSafeEqual(Buffer.from(signature, "base64url"), preferencesSignature(cohortId, seed, choices))) return [];
+  return Array.from(choices, Number);
+}
