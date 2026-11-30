@@ -1,6 +1,12 @@
 name: Deploy site to Pages
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/site/**'
+      - '.github/pages/**'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -23,10 +29,16 @@ jobs:
         uses: actions/checkout@v7
       - name: Configure Pages
         uses: actions/configure-pages@v6
+      - name: Prepare the static site
+        run: |
+          site_dir="$RUNNER_TEMP/tabehodai-pages"
+          mkdir -p "$site_dir"
+          cp -R apps/site/. "$site_dir/"
+          install -D -m 0644 .github/pages/login.html "$site_dir/login/index.html"
       - name: Upload site
         uses: actions/upload-pages-artifact@v5
         with:
-          path: apps/site
+          path: ${{ runner.temp }}/tabehodai-pages
       - name: Deploy site
         id: deployment
         uses: actions/deploy-pages@v5
