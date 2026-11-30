@@ -38,7 +38,7 @@ These settings apply at runtime.
 | `TABEHODAI_DATABASE_URL` | Connect as `tabehodai_portal_member` | Connect as `tabehodai_portal_operator` |
 | `TABEHODAI_DISCOVERY_ORIGIN` | Private GPU runner origin | Same private origin |
 | `TABEHODAI_PORTAL_ORIGIN` | Canonical browser origin, such as `https://tabehod.ai` | Unset |
-| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional HTTPS origin for existing links and browser receipts behind the Cloudflare ingress | Unset |
+| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional second HTTPS origin behind the Cloudflare ingress, including for existing links and browser receipts | Unset |
 | `TABEHODAI_GATEWAY_ORIGIN` | Private gateway origin, such as `http://127.0.0.1:19440` | Unset |
 | `TABEHODAI_API_ORIGIN` | Public API origin, such as `https://api.example.org` | Unset |
 | `TABEHODAI_OPERATOR_PASSWORD_SHA256` | Unset | Lowercase hex SHA-256 of a unique random password |
@@ -168,7 +168,7 @@ Set these variables on the member process.
 | `TABEHODAI_PILOT_SESSION_KEY` | 32 random bytes encoded as 64 lowercase hexadecimal characters |
 | `TABEHODAI_PILOT_CREDENTIAL_KEY` | Separate 32-byte key encoded as lowercase hex that also configures the cohort worker |
 | `TABEHODAI_PORTAL_ORIGIN` | Canonical browser origin over HTTPS. HTTP is supported on loopback for local testing. |
-| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional exact HTTPS origin for existing links, such as `https://pilot.tabehod.ai`. Set this only alongside the Cloudflare tunnel and its Caddy allowlist. |
+| `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional second exact HTTPS origin, such as `https://pilot.tabehod.ai` for existing links. Set this only alongside the Cloudflare Tunnel and its Caddy allowlist. |
 | `TABEHODAI_API_ORIGIN` | Public OpenAI-compatible API origin. The portal adds `/v1`. |
 
 Use at least 128 bits of randomness for each organizer password. Organizer IDs

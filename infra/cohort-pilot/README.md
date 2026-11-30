@@ -136,12 +136,16 @@ as a single-quoted string. Percent-encode reserved characters in database
 credentials when using PostgreSQL URLs.
 
 - Set `TABEHODAI_PUBLIC_HOST` and `TABEHODAI_PILOT_HOST` in `ingress.env` to
-  the canonical and legacy hostnames. Use the canonical HTTPS origin as
-  `TABEHODAI_PORTAL_ORIGIN` in `web.env` and `worker.env`. Set
-  `TABEHODAI_PORTAL_LEGACY_ORIGIN` in `web.env` to the exact legacy HTTPS
-  origin. Set `TABEHODAI_API_ORIGIN` in both files to the existing public
-  inference API origin. Fill in the private discovery origin in
-  `web.env` and `operator.env`.
+  the canonical and legacy hostnames. Set `TABEHODAI_PORTAL_ORIGIN` in
+  `web.env` and `worker.env` to the live HTTPS origin used to issue links.
+  During a move from a live legacy hostname, keep that origin in both files
+  and set `TABEHODAI_PORTAL_LEGACY_ORIGIN` in `web.env` to the new origin
+  while verifying the new route. For a fresh installation with the canonical
+  hostname live, use the canonical origin in both files and set
+  `TABEHODAI_PORTAL_LEGACY_ORIGIN` to the exact legacy HTTPS origin.
+  Set `TABEHODAI_API_ORIGIN` in both files to the existing public inference
+  API origin. Fill in the private discovery origin in `web.env` and
+  `operator.env`.
 - Fill in the two existing gateway database logins and the two new pilot
   logins where the examples name them. The public web process gets only its
   own gateway usage projection and pilot web credentials.
@@ -198,6 +202,8 @@ Run the config checks before starting the services. Start the worker only
 after its environment file is complete and launch is disabled. Set
 `public_host` and `pilot_host` in the shell to the hostnames in `ingress.env`. Use the same
 `pilot_worker_user` as the allowance check and start only one worker instance.
+On an existing installation, restart the enabled services after changing the
+release, units, or environment files so running processes load the changes.
 
 ```sh
 sudo env TABEHODAI_PUBLIC_HOST="$public_host" TABEHODAI_PILOT_HOST="$pilot_host" /usr/bin/caddy validate \
@@ -252,5 +258,8 @@ from `apps/portal` to test these controls with local Caddy and Next.js
 processes.
 
 Verify both HTTPS hosts and the private operator boundary before sharing new
-links. Keep the legacy host available through the lifetime of the old links
-and browser receipts.
+links. Once the canonical hostname serves the Next.js portal over public HTTPS,
+set `TABEHODAI_PORTAL_ORIGIN` in `web.env` and `worker.env` to the canonical
+origin. Set `TABEHODAI_PORTAL_LEGACY_ORIGIN` in `web.env` to the legacy origin
+and restart the web and worker services through the release workflow.
+Keep the legacy host available through the lifetime of the old links and browser receipts.
