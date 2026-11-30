@@ -351,7 +351,7 @@ test("authored tiers enroll more than 50 friends and serialize each last spot", 
   const expectedPolicy = { ...published.commitmentPlan };
   delete expectedPolicy.status;
   expectedPolicy.tiers = expectedPolicy.tiers.map(
-    ({ plannedConcurrentRequestsNow, nextOpeningAt, remainingSpots, ...terms }) => terms,
+    ({ plannedConcurrentRequestsNow, nextOpeningAt, remainingSpots, requestsReceived, ...terms }) => terms,
   );
   assert.deepEqual(candidate.plan, expectedPolicy);
   assert.deepEqual(Object.keys(candidate).sort(), ["enrollments", "owner", "plan", "requestId"]);
