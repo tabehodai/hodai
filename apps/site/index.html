@@ -227,7 +227,7 @@
                     Felt latency is time-to-first-token after each tool result,
                     so the prefix-cache hit rate is the user experience. Rate
                     limits are per key: a slot semaphore plus a prompt-token
-                    rate, so one member's burst does not evict everyone else's
+                    rate, so one friend's burst does not evict everyone else's
                     cache.
                 </p>
             </section>
@@ -258,7 +258,7 @@
                     expert parallelism. Tensor-parallel attention replicates MLA
                     KV across 8 ranks and divides the pool by 8. Three known
                     inconsistencies remain in the v1 model: 5 slots x 128k
-                    exceeds a 380k per-member budget; a 500 x 48k sweep needs
+                    exceeds a 380k per-friend budget; a 500 x 48k sweep needs
                     24M tokens against the 19M pool; the KV size was derived
                     from BF16 and serving is FP8.
                 </p>
