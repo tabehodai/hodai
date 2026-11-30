@@ -149,11 +149,12 @@ credentials when using PostgreSQL URLs.
 - Fill in the two existing gateway database logins and the two new pilot
   logins where the examples name them. The public web process gets only its
   own gateway usage projection and pilot web credentials.
-- Give each organizer a distinct high-entropy password. Set
-  `TABEHODAI_PILOT_ORGANIZERS` to the JSON map of organizer IDs to
-  lowercase SHA-256 digests. IDs use 1 to 64 lowercase letters, digits,
-  underscores or hyphens, starting with a letter or digit. Give the gateway
-  operator a separate high-entropy password and set its digest in
+- Organizers can create an account on the sign-in page. Keep existing
+  entries in `TABEHODAI_PILOT_ORGANIZERS` to preserve their sign-in and cohort
+  access. The optional JSON map pairs organizer IDs with lowercase
+  SHA-256 digests of distinct high-entropy passwords. Reserve the `acct-`
+  prefix for generated account owners. Give the gateway operator a separate
+  high-entropy password and set its digest in
   `operator.env`. [Digest instructions](../../apps/portal/README.md#run-the-portal)
 - Generate three independent 32-byte random values encoded as 64 lowercase
   hex characters. Put the session key in `web.env` and the link secret in

@@ -26,6 +26,14 @@ SET LOCAL ROLE tabehodai_cohort_owner;
 SET LOCAL search_path = tabehodai_cohort, pg_catalog, pg_temp;
 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
+CREATE TABLE IF NOT EXISTS organizer_accounts (
+  owner_id text PRIMARY KEY CHECK (owner_id COLLATE "C" ~ '^acct-[0-9a-f]{26}$'),
+  handle text NOT NULL UNIQUE CHECK (
+    handle COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{2,31}$' AND handle NOT LIKE 'acct-%'
+  ),
+  password_hash text NOT NULL CHECK (password_hash COLLATE "C" ~ '^scrypt-v1\.[0-9a-f]{32}\.[0-9a-f]{64}$')
+);
+
 CREATE TABLE IF NOT EXISTS offer (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
   model text NOT NULL CHECK (model = 'swift-flash-next-cohort'),
@@ -112,6 +120,34 @@ CREATE TABLE IF NOT EXISTS capacity (
   cohort_id uuid REFERENCES cohorts
 );
 INSERT INTO capacity DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+CREATE OR REPLACE FUNCTION create_organizer_account(text, text, text)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  WITH inserted AS (
+    INSERT INTO organizer_accounts (owner_id, handle, password_hash)
+    SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT FROM cohorts WHERE owner_id = $1)
+    ON CONFLICT DO NOTHING
+    RETURNING owner_id
+  )
+  SELECT EXISTS (SELECT FROM inserted)
+$body$;
+
+CREATE OR REPLACE FUNCTION organizer_account_credentials(text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT jsonb_build_object('ownerId', owner_id, 'passwordHash', password_hash)
+  FROM organizer_accounts WHERE handle = $1
+$body$;
+
+CREATE OR REPLACE FUNCTION organizer_account_handle(text)
+RETURNS text LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT handle FROM organizer_accounts WHERE owner_id = $1
+$body$;
 
 CREATE OR REPLACE FUNCTION valid_hash(input text)
 RETURNS boolean LANGUAGE sql IMMUTABLE
@@ -725,6 +761,10 @@ BEGIN
   RETURN true;
 END
 $body$;
+
+GRANT EXECUTE ON FUNCTION
+  create_organizer_account(text, text, text), organizer_account_credentials(text), organizer_account_handle(text)
+TO tabehodai_cohort_web;
 
 GRANT EXECUTE ON FUNCTION
   offerings(), list_cohorts(text), cohort_status(text, uuid),

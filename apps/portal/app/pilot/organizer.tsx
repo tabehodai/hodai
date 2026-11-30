@@ -6,10 +6,11 @@ import type { Cohort, Offering, Organizer } from "../../lib/cohort-pilot";
 import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem } from "./pilot-client";
 
 function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
+  const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  async function signIn(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
     const form = event.currentTarget;
@@ -17,7 +18,10 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
     setError("");
     setSaving(true);
     try {
-      await pilotAction("sign-in", { ownerId: fields.get("ownerId"), password: fields.get("password") });
+      await pilotAction(creating ? "create-account" : "sign-in", {
+        ownerId: fields.get("ownerId"),
+        password: fields.get("password"),
+      });
       form.reset();
       await onSignIn();
     } catch (cause) {
@@ -27,20 +31,35 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
     }
   }
 
+  const label = creating ? "Create account" : "Sign in";
   return (
     <div className="narrow-view">
-      <Intro title="Sign in">Organize a pilot for your friends or check who’s confirmed a seat.</Intro>
-      <form method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={signIn} aria-busy={saving}>
+      <Intro title={label}>{creating
+        ? "Choose an organizer ID and password to manage your cohorts."
+        : "Organize a pilot for your friends or check who’s confirmed a seat."}</Intro>
+      <form key={label} method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={submit} aria-busy={saving}>
         <div className="pilot-field">
           <label htmlFor="organizer-id">Organizer ID</label>
-          <input id="organizer-id" name="ownerId" autoComplete="username" maxLength={64} required />
+          <input id="organizer-id" name="ownerId" autoComplete="username" autoCapitalize="none" spellCheck={false}
+            maxLength={creating ? 32 : 64} minLength={creating ? 3 : undefined}
+            aria-describedby={creating ? "organizer-id-help" : undefined} required />
+          {creating && <p className="small" id="organizer-id-help">
+            Use 3–32 lowercase letters, digits, underscores or hyphens. Start with a letter or digit.
+          </p>}
         </div>
         <div className="pilot-field">
           <label htmlFor="organizer-password">Password</label>
-          <input id="organizer-password" name="password" type="password" autoComplete="current-password" maxLength={160} required />
+          <input id="organizer-password" name="password" type="password" autoComplete={creating ? "new-password" : "current-password"}
+            maxLength={160} minLength={creating ? 15 : undefined}
+            aria-describedby={creating ? "organizer-password-help" : undefined} required />
+          {creating && <p className="small" id="organizer-password-help">Use at least 15 characters.</p>}
         </div>
         <div className="pilot-actions">
-          <button disabled={saving}>{saving ? "Signing in…" : "Sign in"}</button>
+          <button disabled={saving}>{saving ? (creating ? "Creating account…" : "Signing in…") : label}</button>
+          <button type="button" className="secondary" disabled={saving} onClick={() => {
+            setCreating(!creating);
+            setError("");
+          }}>{creating ? "Sign in" : "Create account"}</button>
           {error && <p className="error" role="alert">{error}</p>}
         </div>
       </form>
@@ -230,7 +249,7 @@ export function OrganizerPortal() {
   return (
     <>
       <div className="pilot-toolbar">
-        <Intro title="Your cohorts">Signed in as {organizer.ownerId}.</Intro>
+        <Intro title="Your cohorts">Signed in as {organizer.handle ?? organizer.ownerId}.</Intro>
         <div className="pilot-actions">
           <button className="secondary" onClick={load} disabled={refreshing}>{refreshing ? "Refreshing…" : "Refresh status"}</button>
           <button className="secondary" onClick={signOut} disabled={refreshing}>Sign out</button>

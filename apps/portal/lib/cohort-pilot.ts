@@ -36,5 +36,5 @@ export type Member = CohortFacts & {
   deliveryState: "pending" | "sent" | "needs_attention" | null;
 };
 
-export type Organizer = { ownerId: string; offerings: Offering[]; cohorts: Cohort[] };
+export type Organizer = { ownerId: string; handle: string; offerings: Offering[]; cohorts: Cohort[] };
 export type Claim = { apiBase: string; model: string; key: string };

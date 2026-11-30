@@ -71,6 +71,20 @@ unset portal_operator_password
 The member process returns 404 for the operator route. The operator process
 checks credentials before it reads data and serves no member API.
 
+## Organizer accounts
+
+Open `/login` and choose **Create account**. Use a unique organizer ID of
+3–32 lowercase letters, digits, underscores or hyphens, starting with a letter
+or digit. Passwords must be 15–160 characters. Account creation signs the
+organizer in. Use the same ID and password to return to the dashboard.
+
+Apply [the cohort schema](../../control/cohorts/install.sql) before serving
+this portal release. The installer can run again on an existing database.
+Passwords are stored as salted scrypt verifiers. The portal assigns an
+immutable cohort owner ID when it creates the account. The `acct-` prefix
+is reserved. Existing organizer IDs in `TABEHODAI_PILOT_ORGANIZERS` remain
+valid for sign-in and are reserved when creating accounts.
+
 ## Grant database access
 
 After LiteLLM creates its tables, an authorized database administrator runs
