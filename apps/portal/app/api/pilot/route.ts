@@ -17,16 +17,16 @@ import {
   tokenHash,
   UUID,
 } from "../../../lib/cohort-session";
-import { cohortQuery, memberStatus, redeemClaim } from "../../../lib/cohort-store";
+import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
 import { matchesPortalOrigin } from "../../../lib/config";
 import { guardPilotIngress, withOrganizerAuth } from "../../../lib/pilot-ingress";
 import { cancelStripeTestCheckout, startStripeTestCheckout, stripeTestConfig } from "../../../lib/stripe-test-checkout";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
-type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
+type PublicRecord<T> = T & Pick<Cohort, "joinedCount"> & { joinedCountSettled?: boolean };
 
 function publicRecord<T extends Invite | Member>(value: PublicRecord<T>) {
-  const { joinedCount: _, ...safe } = value;
+  const { joinedCount: _, joinedCountSettled: __, ...safe } = value;
   return safe;
 }
 
@@ -36,14 +36,12 @@ async function findInvite(token: string) {
 }
 
 async function findMember(seed: string, cohortId: string) {
-  const { value: member, checkedAt } = await memberStatus<PublicRecord<Member> | null>(receiptHash(seed, cohortId));
+  const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
   if (!member) return null;
   const status: FriendSignupStatus = publicRecord(member);
   if (status.testCheckout) status.testCheckoutEnabled = Boolean(stripeTestConfig());
   // A changing count would reveal whether a submitted address was already on the list.
-  if (member.fundingApproved === false && !member.testCheckout && Date.parse(member.joinExpiresAt) <= checkedAt.getTime()) {
-    status.interestCount = member.joinedCount;
-  }
+  if (member.joinedCountSettled) status.interestCount = member.joinedCount;
   return status;
 }
 

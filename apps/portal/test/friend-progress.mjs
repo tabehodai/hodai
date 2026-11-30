@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import pg from "pg";
 import { chromium } from "playwright";
@@ -14,9 +15,10 @@ test("friend signup status shows cohort progress without exposing the signup ros
   const db = new pg.Client({ connectionString: databaseUrl() });
   await db.connect();
   t.after(() => db.end());
+  const webDatabase = databaseUrl("progress_test_web", password);
   const sessionKey = randomBytes(32);
   const { origin } = await startPortal(t, {
-    TABEHODAI_COHORT_DATABASE_URL: databaseUrl("progress_test_web", password),
+    TABEHODAI_COHORT_DATABASE_URL: webDatabase,
     TABEHODAI_PILOT_SESSION_KEY: sessionKey.toString("hex"),
   });
   const browser = await chromium.launch({ executablePath: process.env.TABEHODAI_TEST_CHROMIUM || undefined });
@@ -66,8 +68,6 @@ test("friend signup status shows cohort progress without exposing the signup ros
   const live = await (await action(friend, "member", { cohortId: recruiting.cohortId })).json();
   assert.equal(live.interestCount, undefined);
   assert.deepEqual(live, await (await action(outsider, "member", { cohortId: recruiting.cohortId })).json());
-  const anotherFriend = await browser.newPage();
-  await join(anotherFriend, recruiting, otherEmail);
   const interest = await openStatus(recruiting, "Interest registered");
   await interest.getByText("Recruiting", { exact: true }).waitFor();
   await interest.getByText("Target seats", { exact: true }).waitFor();
@@ -75,8 +75,40 @@ test("friend signup status shows cohort progress without exposing the signup ros
   assert.equal(await interest.getByText("Interest signups", { exact: true }).count(), 0);
   assert.equal(await interest.getByText("Access started", { exact: true }).count(), 0);
 
-  await db.query("UPDATE tabehodai_cohort.cohorts SET join_expires_at = now() - interval '1 minute' WHERE id = $1",
-    [recruiting.cohortId]);
+  const writer = new pg.Client({ connectionString: webDatabase });
+  const reader = new pg.Client({ connectionString: webDatabase, options: "-c statement_timeout=5000" });
+  await Promise.all([writer.connect(), reader.connect()]);
+  t.after(() => Promise.all([writer.end(), reader.end()]));
+  await writer.query("BEGIN");
+  const { rows: [{ invite_hash, receipt_hash }] } = await db.query(`SELECT c.invite_hash, m.receipt_hash
+    FROM tabehodai_cohort.cohorts c JOIN tabehodai_cohort.members m ON m.cohort_id = c.id
+    WHERE c.id = $1`, [recruiting.cohortId]);
+  await db.query(`UPDATE tabehodai_cohort.cohorts
+    SET join_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1`, [recruiting.cohortId]);
+  const { rows: [{ signup }] } = await writer.query("SELECT tabehodai_cohort.join_cohort($1, $2, $3) AS signup",
+    [invite_hash, otherEmail, randomBytes(32).toString("hex")]);
+  assert.equal(signup.joinedCount, 2, "The second interest was admitted before the deadline");
+  await db.query(`SELECT pg_sleep(greatest(0, extract(epoch FROM join_expires_at - clock_timestamp())) + 0.05)
+    FROM tabehodai_cohort.cohorts WHERE id = $1`, [recruiting.cohortId]);
+  async function commitWhenReaderWaits() {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const { rows: [{ blockers }] } = await db.query("SELECT pg_blocking_pids($1) AS blockers", [reader.processID]);
+      if (blockers.includes(writer.processID)) {
+        await writer.query("COMMIT");
+        return;
+      }
+      await delay(25);
+    }
+    assert.fail("The post-deadline receipt read did not wait for the admitted signup");
+  }
+  const [{ rows: [{ status: settled }] }] = await Promise.all([
+    reader.query("SELECT tabehodai_cohort.member_status($1) AS status", [receipt_hash]),
+    commitWhenReaderWaits(),
+  ]);
+  assert.equal(settled.joinedCountSettled, true);
+  assert.equal(settled.joinedCount, 2, "The waiting read includes the signup that just committed");
+
   await interest.getByRole("button", { name: "Refresh status" }).click();
   await interest.getByText("Signup closed", { exact: true }).waitFor();
   const interestCount = interest.locator("div").filter({
@@ -89,6 +121,7 @@ test("friend signup status shows cohort progress without exposing the signup ros
   const privateStatus = JSON.parse(rawStatus);
   assert.equal(privateStatus.interestCount, 2);
   assert.equal(privateStatus.joinedCount, undefined);
+  assert.equal(privateStatus.joinedCountSettled, undefined);
   for (const privateValue of [email, otherEmail, recruiting.token]) {
     assert.ok(!rawStatus.includes(privateValue));
     assert.ok(!(await friend.content()).includes(privateValue));
