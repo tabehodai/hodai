@@ -67,9 +67,10 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   );
 }
 
-function CohortForm({ ownerId, offerings, onCreate }: {
+function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
   ownerId: string;
   offerings: Offering[];
+  recruitingOnly?: boolean;
   onCreate: (cohort: Cohort) => void;
 }) {
   const [selectedModel, setSelectedModel] = useState("");
@@ -110,6 +111,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
   return (
     <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create} aria-busy={saving}
         onChange={() => { requestId.current = null; }}>
+      {recruitingOnly && <p>Share a signup link to see who’s interested. Your group can arrange funding separately.</p>}
       <div className="pilot-field">
         <label htmlFor="pilot-model">Model</label>
         <select id="pilot-model" name="model" value={offering.model} onChange={(event) => { setSelectedModel(event.currentTarget.value); setSeats("1"); }}>
@@ -121,7 +123,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
         <select id="pilot-duration" name="duration" aria-describedby="pilot-duration-help">
           {offering.durationOptionsSeconds.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
         </select>
-        <p className="small" id="pilot-duration-help">Time starts when access is ready.</p>
+        <p className="small" id="pilot-duration-help">{recruitingOnly ? "Planned access window after funding and capacity are approved." : "Time starts when access is ready."}</p>
       </div>
       <div className="pilot-fields-pair" key={offering.model + "-limits"}>
         <div className="pilot-field">
@@ -145,6 +147,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
 }
 
 function CohortDetails({ cohort }: { cohort: Cohort }) {
+  const recruiting = cohort.fundingApproved === false;
   return (
     <div className="pilot-detail">
       <section className="panel" aria-labelledby="pilot-cohort-heading">
@@ -153,6 +156,7 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
           <CohortStatus cohort={cohort} />
         </div>
         <CohortFacts cohort={cohort} />
+        {recruiting && <p>{cohort.joinedCount} {cohort.joinedCount === 1 ? "signup" : "signups"} so far. Access requires separate funding and available capacity.</p>}
         {cohort.attentionCode && <p className="error">This cohort needs operator attention.</p>}
       </section>
       {canJoin(cohort) && (
@@ -162,14 +166,14 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
-          <h2 id="pilot-members-heading">Who’s coming?</h2>
+          <h2 id="pilot-members-heading">{recruiting ? "Interested members" : "Who’s coming?"}</h2>
           <table className="pilot-members">
             <thead><tr><th scope="col">Email address</th><th scope="col">Confirmation</th></tr></thead>
             <tbody>
               {cohort.members.map((member) => (
                 <tr key={member.id}>
                   <td>{member.email}</td>
-                  <td>{member.confirmedAt ? <DateTime value={member.confirmedAt} /> : "Pending"}</td>
+                  <td>{member.confirmedAt ? <DateTime value={member.confirmedAt} /> : recruiting ? "Unverified" : "Pending"}</td>
                 </tr>
               ))}
             </tbody>
@@ -272,7 +276,7 @@ export function OrganizerPortal() {
           ? <CohortDetails key={selected.id} cohort={selected} />
           : <section aria-labelledby="pilot-new-heading">
               <h2 className="pilot-new-heading" id="pilot-new-heading">New cohort</h2>
-              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} onCreate={onCreate} />
+              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly} onCreate={onCreate} />
             </section>}
       </div>
     </>

@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS cohorts (
     CHECK (state IN ('open', 'queued', 'starting', 'active', 'ending', 'ended', 'failed'))
 );
 
+-- Cohorts from the configured pilot retain their existing activation behavior.
+ALTER TABLE cohorts ADD COLUMN IF NOT EXISTS funding_approved boolean NOT NULL DEFAULT true
+  CHECK (funding_approved OR state = 'open');
+ALTER TABLE cohorts ALTER COLUMN funding_approved DROP DEFAULT;
+
 CREATE INDEX IF NOT EXISTS cohorts_owner_idx ON cohorts (owner_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS members (
@@ -166,6 +171,7 @@ AS $body$
   SELECT jsonb_build_object(
     'id', c.id, 'model', c.model, 'durationSeconds', c.duration_seconds,
     'memberCount', c.member_count, 'concurrency', c.concurrency, 'state', c.state,
+    'fundingApproved', c.funding_approved,
     'joinExpiresAt', c.join_expires_at, 'startsAt', c.starts_at, 'expiresAt', c.expires_at,
     'joinedCount', count(m.id), 'confirmedCount', count(m.confirmed_at)
   )
@@ -209,16 +215,37 @@ AS $body$
   )
 $body$;
 
-CREATE OR REPLACE FUNCTION offerings()
-RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+CREATE OR REPLACE FUNCTION cohort_offer(boolean)
+RETURNS SETOF offer LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT * FROM offer
+  UNION ALL
+  -- These are the documented pilot terms for planning a cohort before funding.
+  SELECT true, 'swift-flash-next-cohort', ARRAY[3600], 4, 4, 86400
+  WHERE $1 AND NOT EXISTS (SELECT FROM offer)
+$body$;
+
+CREATE OR REPLACE FUNCTION offering_options(boolean)
+RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
   SELECT coalesce(jsonb_agg(jsonb_build_object(
     'model', o.model, 'durationOptionsSeconds', o.duration_options_seconds,
     'maxMembers', o.max_members, 'maxConcurrency', o.max_concurrency,
     'joinWindowSeconds', o.join_window_seconds
-  )), '[]'::jsonb) FROM offer o
+  )), '[]'::jsonb) FROM cohort_offer($1) o
 $body$;
+
+CREATE OR REPLACE FUNCTION offerings()
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT offering_options(false) $body$;
+
+CREATE OR REPLACE FUNCTION recruiting_offerings()
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT offering_options(true) $body$;
 
 CREATE OR REPLACE FUNCTION cohort_status(text, uuid)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
@@ -235,8 +262,8 @@ AS $body$
   FROM cohorts c WHERE c.owner_id = $1
 $body$;
 
-CREATE OR REPLACE FUNCTION create_cohort(text, uuid, text, integer, integer, integer, text)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean)
+RETURNS jsonb LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
 DECLARE
@@ -250,14 +277,15 @@ BEGIN
   END IF;
   SELECT * INTO c FROM cohorts WHERE id = $2;
   IF FOUND THEN
-    IF (c.owner_id, c.model, c.duration_seconds, c.member_count, c.concurrency, c.invite_hash)
-       IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7) THEN
+    IF (c.owner_id, c.model, c.duration_seconds, c.member_count,
+        c.concurrency, c.invite_hash, c.funding_approved)
+       IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8) THEN
       RETURN private_status(c);
     END IF;
     RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
   END IF;
 
-  SELECT * INTO supported FROM offer;
+  SELECT * INTO supported FROM cohort_offer(NOT $8);
   IF NOT FOUND OR $3 IS DISTINCT FROM supported.model
      OR $4 IS NULL OR NOT ($4 = ANY(supported.duration_options_seconds))
      OR $5 IS NULL OR $5 NOT BETWEEN 1 AND supported.max_members
@@ -266,20 +294,31 @@ BEGIN
   END IF;
 
   INSERT INTO cohorts (id, owner_id, model, duration_seconds, member_count, concurrency, invite_hash,
-                       created_at, join_expires_at)
-  VALUES ($2, $1, $3, $4, $5, $6, $7, created, created + make_interval(secs => supported.join_window_seconds))
+                       created_at, join_expires_at, funding_approved)
+  VALUES ($2, $1, $3, $4, $5, $6, $7, created, created + make_interval(secs => supported.join_window_seconds), $8)
   ON CONFLICT DO NOTHING RETURNING * INTO c;
 
   IF NOT FOUND THEN
     SELECT * INTO c FROM cohorts WHERE id = $2;
-    IF NOT FOUND OR (c.owner_id, c.model, c.duration_seconds, c.member_count, c.concurrency, c.invite_hash)
-       IS DISTINCT FROM ($1, $3, $4, $5, $6, $7) THEN
+    IF NOT FOUND OR (c.owner_id, c.model, c.duration_seconds, c.member_count,
+                     c.concurrency, c.invite_hash, c.funding_approved)
+       IS DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8) THEN
       RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
     END IF;
   END IF;
   RETURN private_status(c);
 END
 $body$;
+
+CREATE OR REPLACE FUNCTION create_cohort(text, uuid, text, integer, integer, integer, text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, true) $body$;
+
+CREATE OR REPLACE FUNCTION create_recruiting_cohort(text, uuid, text, integer, integer, integer, text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false) $body$;
 
 CREATE OR REPLACE FUNCTION invite_status(text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
@@ -337,7 +376,7 @@ BEGIN
     VALUES (c.id, normalized_email, $3, joined)
     ON CONFLICT (receipt_hash) DO NOTHING RETURNING * INTO m;
 
-    IF m.id IS NOT NULL THEN
+    IF m.id IS NOT NULL AND c.funding_approved THEN
       INSERT INTO jobs (cohort_id, member_id, kind, valid_until)
       VALUES (c.id, m.id, 'confirm', least(c.join_expires_at, joined + interval '24 hours'));
     END IF;
@@ -346,8 +385,7 @@ BEGIN
 END
 $body$;
 
--- This is the admission transition. A payment integration can replace the
--- confirmation prerequisite here while keeping the locked threshold update.
+-- Only funded cohorts verify and admit contacts, then queue at the seat threshold.
 CREATE OR REPLACE FUNCTION confirm_contact(text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -365,7 +403,7 @@ BEGIN
   SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
   SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
   admitted := clock_timestamp();
-  IF NOT EXISTS (
+  IF NOT c.funding_approved OR NOT EXISTS (
     SELECT FROM jobs WHERE kind = 'confirm' AND member_id = m.id AND valid_until > admitted
   ) THEN
     RETURN NULL;
@@ -402,7 +440,7 @@ BEGIN
   SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
   SELECT * INTO m FROM members WHERE id = m.id FOR UPDATE;
   IF m.claim_hash IS DISTINCT FROM $1 OR m.credential IS NULL
-     OR c.state <> 'active' OR c.expires_at <= clock_timestamp() THEN
+     OR NOT c.funding_approved OR c.state <> 'active' OR c.expires_at <= clock_timestamp() THEN
     RETURN NULL;
   END IF;
 
@@ -438,9 +476,10 @@ BEGIN
     AND (q.lease_until IS NULL OR q.lease_until <= claimed)
     AND (q.valid_until IS NULL OR q.valid_until > claimed)
     AND CASE q.kind
-      WHEN 'confirm' THEN cohort.state = 'open' AND cohort.join_expires_at > claimed AND q.attempts < 3
+      WHEN 'confirm' THEN cohort.funding_approved AND cohort.state = 'open'
+        AND cohort.join_expires_at > claimed AND q.attempts < 3
         AND EXISTS (SELECT FROM members m WHERE m.id = q.member_id AND m.confirmed_at IS NULL)
-      WHEN 'activate' THEN (holder IS NULL OR holder = cohort.id)
+      WHEN 'activate' THEN cohort.funding_approved AND (holder IS NULL OR holder = cohort.id)
         AND cohort.state IN ('queued', 'starting')
       WHEN 'notify' THEN cohort.state = 'active'
       WHEN 'teardown' THEN holder = cohort.id AND cohort.state IN ('active', 'ending')
@@ -767,8 +806,9 @@ GRANT EXECUTE ON FUNCTION
 TO tabehodai_cohort_web;
 
 GRANT EXECUTE ON FUNCTION
-  offerings(), list_cohorts(text), cohort_status(text, uuid),
+  offerings(), recruiting_offerings(), list_cohorts(text), cohort_status(text, uuid),
   create_cohort(text, uuid, text, integer, integer, integer, text),
+  create_recruiting_cohort(text, uuid, text, integer, integer, integer, text),
   invite_status(text), join_cohort(text, text, text), member_status(text),
   confirm_contact(text), redeem_claim(text)
 TO tabehodai_cohort_web;

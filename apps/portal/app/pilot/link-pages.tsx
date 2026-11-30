@@ -56,10 +56,13 @@ function SignupLink({ token }: { token?: string | null }) {
   }
 
   const open = signup && canJoin(signup.invite);
+  const recruiting = signup?.invite.fundingApproved === false;
   return (
     <>
       <Intro title="Join a pilot cohort">
-        {signup && open && !signup.hasSignup && "Want in? Confirm your email to claim a seat."}
+        {signup && open && !signup.hasSignup && (recruiting
+          ? "Register your interest. Access depends on funding and available capacity."
+          : "Want in? Confirm your email to claim a seat.")}
       </Intro>
       {token === null && <p className="panel pilot-card">Reopen the signup link from your organizer.</p>}
       {token !== null && loading && <p role="status">Loading your signup link…</p>}
@@ -84,10 +87,10 @@ function SignupLink({ token }: { token?: string | null }) {
               <div className="pilot-field">
                 <label htmlFor="signup-email">Email address</label>
                 <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required aria-describedby="signup-email-help" />
-                <p className="small" id="signup-email-help">We’ll send a confirmation link to this address.</p>
+                <p className="small" id="signup-email-help">{recruiting ? "Your organizer can see this address." : "We’ll send a confirmation link to this address."}</p>
               </div>
               <div className="pilot-actions">
-                <button disabled={saving}>{saving ? "Joining…" : "Join pilot"}</button>
+                <button disabled={saving}>{saving ? "Submitting…" : recruiting ? "Register interest" : "Join pilot"}</button>
                 {error && <p className="error" role="alert">{error}</p>}
               </div>
             </form>

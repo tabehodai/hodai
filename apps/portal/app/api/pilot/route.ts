@@ -86,14 +86,14 @@ function boundedInteger(value: unknown) {
 async function organizerRequest(request: NextRequest, body: Record<string, unknown>) {
   const organizer = await organizerSession(request);
   if (!organizer) return fail("Sign in to manage your cohorts.", 401);
-  const { ownerId: owner, handle } = organizer;
+  const { ownerId: owner, handle, account: recruitingOnly } = organizer;
 
   if (body.action === "organizer") {
     const [offerings, cohorts] = await Promise.all([
-      cohortQuery<Offering[]>("offerings()"),
+      cohortQuery<Offering[]>(recruitingOnly ? "recruiting_offerings()" : "offerings()"),
       cohortQuery<PrivateCohort[]>("list_cohorts($1::text)", [owner]),
     ]);
-    return reply({ ownerId: owner, handle, offerings, cohorts: cohorts.map(shareLink) });
+    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink) });
   }
 
   const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency } = body;
@@ -105,7 +105,9 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   }
 
   const created = await cohortQuery<PrivateCohort>(
-    "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
+    recruitingOnly
+      ? "create_recruiting_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)"
+      : "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
     [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId))],
   );
   return reply(shareLink(created), 201);

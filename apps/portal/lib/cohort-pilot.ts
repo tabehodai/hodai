@@ -14,6 +14,7 @@ type CohortFacts = {
   memberCount: number;
   concurrency: number;
   state: CohortState;
+  fundingApproved?: boolean;
   joinExpiresAt: string;
   startsAt: string | null;
   expiresAt: string | null;
@@ -36,5 +37,5 @@ export type Member = CohortFacts & {
   deliveryState: "pending" | "sent" | "needs_attention" | null;
 };
 
-export type Organizer = { ownerId: string; handle: string; offerings: Offering[]; cohorts: Cohort[] };
+export type Organizer = { ownerId: string; handle: string; offerings: Offering[]; cohorts: Cohort[]; recruitingOnly?: boolean };
 export type Claim = { apiBase: string; model: string; key: string };
