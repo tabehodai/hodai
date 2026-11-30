@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
-import type { Cohort, Invite, Member, Offering } from "../../../lib/cohort-pilot";
+import type { Cohort, Invite, Member, Offering, TestCheckoutPrice } from "../../../lib/cohort-pilot";
 import {
   inviteToken,
   issueMemberSeed,
@@ -20,6 +20,7 @@ import {
 import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
 import { matchesPortalOrigin } from "../../../lib/config";
 import { guardPilotIngress, withOrganizerAuth } from "../../../lib/pilot-ingress";
+import { cancelStripeTestCheckout, startStripeTestCheckout, stripeTestConfig } from "../../../lib/stripe-test-checkout";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
 type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
@@ -36,6 +37,7 @@ async function findInvite(token: string) {
 
 async function findMember(seed: string, cohortId: string) {
   const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
+  if (member?.testCheckout) member.testCheckoutEnabled = Boolean(stripeTestConfig());
   return member && publicRecord(member);
 }
 
@@ -89,25 +91,28 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   const { ownerId: owner, handle, account: recruitingOnly } = organizer;
 
   if (body.action === "organizer") {
-    const [offerings, cohorts] = await Promise.all([
+    const [offerings, cohorts, testCheckoutPrices] = await Promise.all([
       cohortQuery<Offering[]>(recruitingOnly ? "recruiting_offerings()" : "offerings()"),
       cohortQuery<PrivateCohort[]>("list_cohorts($1::text)", [owner]),
+      stripeTestConfig() ? cohortQuery<Record<number, TestCheckoutPrice>>("stripe_test_offers()") : undefined,
     ]);
-    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink) });
+    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink), testCheckoutPrices });
   }
 
-  const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency } = body;
+  const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency, checkoutMode } = body;
   if (ownerId !== owner) return fail("The signed-in organizer changed. Refresh status before creating a cohort.", 409);
   if (typeof cohortId !== "string" || !UUID.test(cohortId) ||
       typeof model !== "string" || !/^[a-zA-Z0-9_.:/-]{1,128}$/.test(model) ||
       ![durationSeconds, memberCount, concurrency].every(boundedInteger)) {
     return fail("Choose an offered model, duration, seat count, and concurrency.", 400);
   }
+  if (checkoutMode !== undefined && checkoutMode !== "stripe-test") return fail("Choose an available seat payment option.", 400);
+  if (checkoutMode === "stripe-test" && !stripeTestConfig()) return fail("Stripe test checkout is unavailable.", 404);
 
+  const createFunction = checkoutMode === "stripe-test" ? "create_stripe_test_cohort"
+    : recruitingOnly ? "create_recruiting_cohort" : "create_cohort";
   const created = await cohortQuery<PrivateCohort>(
-    recruitingOnly
-      ? "create_recruiting_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)"
-      : "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
+    `${createFunction}($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)`,
     [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId))],
   );
   return reply(shareLink(created), 201);
@@ -137,6 +142,35 @@ async function inviteRequest(request: NextRequest, body: Record<string, unknown>
   const response = reply(publicRecord(member));
   markSignup(response, invite.id, seed);
   return response;
+}
+
+async function checkoutRequest(request: NextRequest, body: Record<string, unknown>) {
+  const config = stripeTestConfig();
+  if (!config) return fail("Stripe test checkout is unavailable.", 404);
+  const seed = memberSeed(request);
+  const { cohortId } = body;
+  if (!seed || typeof cohortId !== "string" || !UUID.test(cohortId)) {
+    return fail("Open the signup status in the browser where you first joined.", 404);
+  }
+  const member = await findMember(seed, cohortId);
+  if (!member?.testCheckout) return fail("Stripe test checkout is unavailable for this signup.", 404);
+  const receipt = receiptHash(seed, cohortId);
+
+  try {
+    if (body.action === "cancel-checkout") {
+      await cancelStripeTestCheckout(config, receipt);
+      return reply(await findMember(seed, cohortId));
+    }
+    // POST already verified this origin against the configured public hosts.
+    const origin = request.headers.get("origin") ?? pilotOrigin();
+    const returnUrl = origin + cohortLinkPrefix(origin) + "/status/" + cohortId;
+    return reply({ url: await startStripeTestCheckout(config, receipt, returnUrl) });
+  } catch (error) {
+    const code = dbCode(error);
+    if (code === "TH409") return fail("A test checkout seat is unavailable. Refresh your signup status.", 409);
+    if (code === "TH410") return fail("The test checkout window has closed.", 410);
+    throw error;
+  }
 }
 
 function dbCode(error: unknown): string {
@@ -191,6 +225,9 @@ export async function POST(request: NextRequest) {
       case "invite":
       case "join":
         return await inviteRequest(request, body);
+      case "checkout":
+      case "cancel-checkout":
+        return await checkoutRequest(request, body);
       case "member": {
         const seed = memberSeed(request);
         const { cohortId } = body;

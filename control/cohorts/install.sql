@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS members (
   UNIQUE (cohort_id, id)
 );
 
+CREATE TABLE IF NOT EXISTS stripe_test_prices (
+  duration_seconds integer PRIMARY KEY CHECK (duration_seconds BETWEEN 1 AND 2592000),
+  currency text NOT NULL CHECK (currency IN ('usd', 'eur', 'gbp')),
+  amount_minor integer NOT NULL CHECK (amount_minor BETWEEN 50 AND 99999999)
+);
+
+-- Snapshot the selected offer so a price change only affects new cohorts.
+CREATE TABLE IF NOT EXISTS stripe_test_cohorts (
+  cohort_id uuid PRIMARY KEY REFERENCES cohorts,
+  currency text NOT NULL CHECK (currency IN ('usd', 'eur', 'gbp')),
+  amount_minor integer NOT NULL CHECK (amount_minor BETWEEN 50 AND 99999999)
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   cohort_id uuid NOT NULL REFERENCES cohorts,
@@ -164,6 +177,194 @@ RETURNS boolean LANGUAGE sql IMMUTABLE
 SET search_path = pg_catalog, pg_temp
 AS $$ SELECT coalesce(input ~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$', false) $$;
 
+CREATE TABLE IF NOT EXISTS stripe_test_checkouts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cohort_id uuid NOT NULL REFERENCES stripe_test_cohorts (cohort_id),
+  member_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'expired')),
+  session_id text UNIQUE CHECK (session_id ~ '^cs_test_[a-zA-Z0-9_]{1,128}$'),
+  settled_event_id text UNIQUE CHECK (settled_event_id ~ '^evt_[a-zA-Z0-9_]{1,128}$'),
+  expires_at timestamptz NOT NULL,
+  return_url text NOT NULL,
+  FOREIGN KEY (cohort_id, member_id) REFERENCES members (cohort_id, id),
+  CHECK (status <> 'paid' OR (session_id IS NOT NULL AND settled_event_id IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS stripe_test_checkouts_member_open_idx
+  ON stripe_test_checkouts (member_id) WHERE status IN ('pending', 'paid');
+CREATE INDEX IF NOT EXISTS stripe_test_checkouts_cohort_open_idx
+  ON stripe_test_checkouts (cohort_id) WHERE status IN ('pending', 'paid');
+
+CREATE OR REPLACE FUNCTION stripe_test_checkout_view(a stripe_test_checkouts)
+RETURNS jsonb LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT jsonb_build_object(
+    'id', a.id, 'cohortId', a.cohort_id, 'memberId', a.member_id,
+    'amountMinor', p.amount_minor, 'currency', p.currency, 'sessionId', a.session_id,
+    'expiresAt', extract(epoch FROM a.expires_at)::bigint, 'returnUrl', a.return_url
+  )
+  FROM stripe_test_cohorts p WHERE p.cohort_id = a.cohort_id
+$body$;
+
+CREATE OR REPLACE FUNCTION reserve_stripe_test_checkout(text, text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+  a stripe_test_checkouts%ROWTYPE;
+  checked_at timestamptz;
+  deadline timestamptz;
+BEGIN
+  SELECT * INTO m FROM members WHERE valid_hash($1) AND receipt_hash = $1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Signup unavailable';
+  END IF;
+  IF $2 IS NULL OR length($2) > 2048 OR $2 !~ '^https?://[^[:space:]]+$' THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid checkout return URL';
+  END IF;
+
+  -- Serialize changes to seat occupancy, including expiry and retries.
+  SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
+  checked_at := clock_timestamp();
+  IF c.funding_approved OR NOT EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Checkout unavailable';
+  END IF;
+
+  -- Stripe requires 30 minutes to create a Session. Leave room for the API call.
+  -- A bound Session stays reserved until Stripe reports its terminal state.
+  UPDATE stripe_test_checkouts SET status = 'expired'
+  WHERE cohort_id = c.id AND status = 'pending' AND session_id IS NULL
+    AND expires_at <= checked_at + interval '31 minutes';
+
+  SELECT * INTO a FROM stripe_test_checkouts WHERE member_id = m.id AND status IN ('pending', 'paid');
+  IF FOUND THEN
+    IF a.status = 'paid' THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Seat already paid';
+    END IF;
+    RETURN stripe_test_checkout_view(a);
+  END IF;
+
+  deadline := date_trunc('second', least(c.join_expires_at, checked_at + interval '40 minutes'));
+  IF c.state <> 'open' OR deadline < checked_at + interval '32 minutes' THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Checkout signup window closed';
+  END IF;
+  IF (SELECT count(*) FROM stripe_test_checkouts WHERE cohort_id = c.id AND status IN ('pending', 'paid')) >= c.member_count THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Checkout seats unavailable';
+  END IF;
+
+  INSERT INTO stripe_test_checkouts (cohort_id, member_id, expires_at, return_url)
+  VALUES (c.id, m.id, deadline, $2) RETURNING * INTO a;
+  RETURN stripe_test_checkout_view(a);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION find_stripe_test_checkout(text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT stripe_test_checkout_view(a)
+  FROM stripe_test_checkouts a JOIN members m ON m.id = a.member_id
+  WHERE valid_hash($1) AND m.receipt_hash = $1 AND a.status = 'pending'
+$body$;
+
+CREATE OR REPLACE FUNCTION bind_stripe_test_checkout(uuid, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+BEGIN
+  IF $2 IS NULL OR $2 !~ '^cs_test_[a-zA-Z0-9_]{1,128}$' THEN
+    RETURN false;
+  END IF;
+  PERFORM id FROM cohorts
+  WHERE id = (SELECT cohort_id FROM stripe_test_checkouts WHERE id = $1)
+  FOR UPDATE;
+
+  UPDATE stripe_test_checkouts SET session_id = $2
+  WHERE id = $1 AND status = 'pending' AND (session_id IS NULL OR session_id = $2)
+    AND expires_at > clock_timestamp();
+  RETURN FOUND;
+EXCEPTION WHEN unique_violation THEN
+  RETURN false;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION cancel_unbound_stripe_test_checkout(uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+BEGIN
+  PERFORM id FROM cohorts
+  WHERE id = (SELECT cohort_id FROM stripe_test_checkouts WHERE id = $1)
+  FOR UPDATE;
+
+  UPDATE stripe_test_checkouts SET status = 'expired'
+  WHERE id = $1 AND status = 'pending' AND session_id IS NULL;
+  RETURN FOUND;
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION settle_stripe_test_checkout(uuid, uuid, uuid, text, integer, text, text, text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  a stripe_test_checkouts%ROWTYPE;
+BEGIN
+  IF $4 IS NULL OR $4 !~ '^cs_test_[a-zA-Z0-9_]{1,128}$'
+     OR $7 IS NULL OR $7 NOT IN ('paid', 'expired')
+     OR ($7 = 'paid' AND $8 IS NULL)
+     OR ($8 IS NOT NULL AND $8 !~ '^evt_[a-zA-Z0-9_]{1,128}$') THEN
+    RETURN false;
+  END IF;
+
+  PERFORM id FROM cohorts WHERE id = $2 FOR UPDATE;
+  SELECT chk.* INTO a
+  FROM stripe_test_checkouts chk JOIN stripe_test_cohorts p ON p.cohort_id = chk.cohort_id
+  WHERE chk.id = $1 AND chk.cohort_id = $2 AND chk.member_id = $3 AND chk.session_id = $4
+    AND p.amount_minor = $5 AND p.currency = $6;
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+  IF a.status <> 'pending' THEN
+    RETURN true;
+  END IF;
+
+  UPDATE stripe_test_checkouts SET status = $7, settled_event_id = $8 WHERE id = a.id;
+  RETURN true;
+EXCEPTION WHEN unique_violation THEN
+  RETURN false;
+END
+$body$;
+
+GRANT EXECUTE ON FUNCTION
+  reserve_stripe_test_checkout(text, text), find_stripe_test_checkout(text),
+  bind_stripe_test_checkout(uuid, text), cancel_unbound_stripe_test_checkout(uuid),
+  settle_stripe_test_checkout(uuid, uuid, uuid, text, integer, text, text, text)
+TO tabehodai_cohort_web;
+
+CREATE OR REPLACE FUNCTION stripe_test_offers()
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT coalesce(jsonb_object_agg(duration_seconds, jsonb_build_object(
+    'currency', currency, 'amountMinor', amount_minor
+  )), '{}'::jsonb) FROM stripe_test_prices
+$body$;
+
+CREATE OR REPLACE FUNCTION stripe_test_member_status(uuid)
+RETURNS text LANGUAGE sql
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT coalesce(
+    (SELECT checkout.status FROM stripe_test_checkouts checkout
+     WHERE checkout.member_id = $1 AND checkout.status IN ('pending', 'paid')),
+    'available'
+  )
+$body$;
+
 CREATE OR REPLACE FUNCTION public_status(c cohorts)
 RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -174,7 +375,13 @@ AS $body$
     'fundingApproved', c.funding_approved,
     'joinExpiresAt', c.join_expires_at, 'startsAt', c.starts_at, 'expiresAt', c.expires_at,
     'joinedCount', count(m.id), 'confirmedCount', count(m.confirmed_at)
-  )
+  ) || coalesce((
+    SELECT jsonb_build_object('testCheckout', jsonb_build_object(
+      'currency', p.currency, 'amountMinor', p.amount_minor,
+      'paidCount', (SELECT count(*) FROM stripe_test_checkouts checkout
+                    WHERE checkout.cohort_id = c.id AND checkout.status = 'paid')
+    )) FROM stripe_test_cohorts p WHERE p.cohort_id = c.id
+  ), '{}'::jsonb)
   FROM members m WHERE m.cohort_id = c.id
 $body$;
 
@@ -184,7 +391,10 @@ SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
   SELECT public_status(c) || jsonb_build_object(
     'members', coalesce(
-      (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email, 'confirmedAt', m.confirmed_at)
+      (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'email', m.email, 'confirmedAt', m.confirmed_at) ||
+                         CASE WHEN EXISTS (SELECT FROM stripe_test_cohorts p WHERE p.cohort_id = c.id)
+                           THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
+                           ELSE '{}'::jsonb END
                         ORDER BY m.joined_at, m.id) FROM members m WHERE m.cohort_id = c.id),
       '[]'::jsonb
     ),
@@ -212,7 +422,9 @@ AS $body$
       FROM jobs j WHERE j.member_id = m.id AND j.kind = 'notify'
         AND (j.completed_at IS NOT NULL OR j.valid_until > clock_timestamp())
     )
-  )
+  ) || CASE WHEN m.id IS NOT NULL AND EXISTS (SELECT FROM stripe_test_cohorts p WHERE p.cohort_id = c.id)
+    THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
+    ELSE '{}'::jsonb END
 $body$;
 
 CREATE OR REPLACE FUNCTION cohort_offer(boolean)
@@ -262,12 +474,13 @@ AS $body$
   FROM cohorts c WHERE c.owner_id = $1
 $body$;
 
-CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean)
+CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean)
 RETURNS jsonb LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
 DECLARE
   supported offer%ROWTYPE;
+  price stripe_test_prices%ROWTYPE;
   c cohorts%ROWTYPE;
   created timestamptz := clock_timestamp();
 BEGIN
@@ -279,7 +492,8 @@ BEGIN
   IF FOUND THEN
     IF (c.owner_id, c.model, c.duration_seconds, c.member_count,
         c.concurrency, c.invite_hash, c.funding_approved)
-       IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8) THEN
+       IS NOT DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8)
+       AND EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) = $9 THEN
       RETURN private_status(c);
     END IF;
     RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
@@ -293,6 +507,13 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Unsupported cohort offer';
   END IF;
 
+  IF $9 THEN
+    SELECT * INTO price FROM stripe_test_prices WHERE duration_seconds = $4;
+    IF NOT FOUND OR supported.join_window_seconds < 60 * 60 THEN
+      RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Unavailable Stripe test checkout offer';
+    END IF;
+  END IF;
+
   INSERT INTO cohorts (id, owner_id, model, duration_seconds, member_count, concurrency, invite_hash,
                        created_at, join_expires_at, funding_approved)
   VALUES ($2, $1, $3, $4, $5, $6, $7, created, created + make_interval(secs => supported.join_window_seconds), $8)
@@ -302,9 +523,12 @@ BEGIN
     SELECT * INTO c FROM cohorts WHERE id = $2;
     IF NOT FOUND OR (c.owner_id, c.model, c.duration_seconds, c.member_count,
                      c.concurrency, c.invite_hash, c.funding_approved)
-       IS DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8) THEN
+       IS DISTINCT FROM ($1, $3, $4, $5, $6, $7, $8)
+       OR EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id) <> $9 THEN
       RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Cohort already exists';
     END IF;
+  ELSIF $9 THEN
+    INSERT INTO stripe_test_cohorts VALUES (c.id, price.currency, price.amount_minor);
   END IF;
   RETURN private_status(c);
 END
@@ -313,12 +537,19 @@ $body$;
 CREATE OR REPLACE FUNCTION create_cohort(text, uuid, text, integer, integer, integer, text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, true) $body$;
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, true, false) $body$;
 
 CREATE OR REPLACE FUNCTION create_recruiting_cohort(text, uuid, text, integer, integer, integer, text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false) $body$;
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, false) $body$;
+
+CREATE OR REPLACE FUNCTION create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$ SELECT insert_cohort($1, $2, $3, $4, $5, $6, $7, false, true) $body$;
+
+DROP FUNCTION IF EXISTS insert_cohort(text, uuid, text, integer, integer, integer, text, boolean);
 
 CREATE OR REPLACE FUNCTION invite_status(text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
@@ -809,6 +1040,7 @@ GRANT EXECUTE ON FUNCTION
   offerings(), recruiting_offerings(), list_cohorts(text), cohort_status(text, uuid),
   create_cohort(text, uuid, text, integer, integer, integer, text),
   create_recruiting_cohort(text, uuid, text, integer, integer, integer, text),
+  stripe_test_offers(), create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text),
   invite_status(text), join_cohort(text, text, text), member_status(text),
   confirm_contact(text), redeem_claim(text)
 TO tabehodai_cohort_web;

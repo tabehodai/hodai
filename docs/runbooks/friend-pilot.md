@@ -12,6 +12,48 @@ Configure one offer for the dedicated `swift-flash-next-cohort` route. Allow up 
 
 Create an organizer account at `https://tabehod.ai/login`, choose the planned duration and seat count, and create a cohort. Share the signup link with your friends. Each signup records an unverified email address that appears in your organizer dashboard. Arrange funding separately with the pilot operator. The configured funded pilot flow below is used for approved access.
 
+## Try Stripe Checkout in a sandbox
+
+The operator can enable Stripe test checkout for particular durations. Apply
+`control/cohorts/install.sql` and add a row per supported duration to
+`tabehodai_cohort.stripe_test_prices`. Set its currency to `usd`, `eur`, or
+`gbp` and its per-seat amount in cents or pence. Use at least 50 minor units
+and set an offer signup window of at least one hour. Members can start a new
+test checkout until 32 minutes before signups close. Each new cohort keeps the
+price that was offered when it was created.
+
+In a Stripe sandbox, set a test API key with Checkout Session write access as
+`TABEHODAI_STRIPE_TEST_SECRET_KEY` in the portal's secret configuration. Add a
+webhook endpoint for `POST /api/stripe/webhook` on the reachable HTTPS portal
+origin configured in `TABEHODAI_PORTAL_ORIGIN`.
+Subscribe to the Checkout Session snapshot events
+`checkout.session.completed` and `checkout.session.expired` with API version
+`2026-11-18.endive`. Store its signing secret in
+`TABEHODAI_STRIPE_TEST_WEBHOOK_SECRET`. Managed releases keep checkout disabled
+until the deployment supplies both sandbox secrets. Use Stripe's default
+hosted Checkout domain and enable cards in the sandbox.
+[Stripe webhook setup](https://docs.stripe.com/events/set-up-events)
+
+1. Create a cohort and select **Stripe test checkout** under **Seat payment**.
+2. Open the signup link in a member browser and enter a test email address.
+   Open Stripe test checkout from the signup status and use a Stripe test card.
+3. Return to signup status in the same browser and refresh until **Test payment
+   recorded** appears. Check the same count in the organizer dashboard.
+4. For a second signup, return from Checkout without paying. Resume the same
+   checkout, or select **Cancel test checkout** to release the seat after Stripe
+   expires that session. Retry to start a new session.
+
+If a completed checkout stays pending, check the sandbox's webhook delivery.
+Fix the delivery and resend the original completion event.
+[Stripe webhook delivery](https://docs.stripe.com/events/manage-webhook-endpoints)
+
+A signed Stripe payment event records one test seat. Returning from Stripe
+only opens the status page. Test seats leave the cohort unfunded and queue
+zero confirmation messages, GPU rentals, or access keys. Live seat sales
+require a separate launch that funds capacity and handles refunds when the
+cohort cannot run.
+[Stripe test cards](https://docs.stripe.com/testing#cards)
+
 ## Run a funded cohort
 
 1. Choose **Sign in** on the homepage, choose the duration and seat count, and create the cohort. Copy the signup link and share it with the intended group.

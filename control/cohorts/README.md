@@ -42,6 +42,21 @@ Funded pilot organizers arrange funding outside Tabehodai before sharing the lin
 
 Recruiting cohorts record interest and show the organizer a roster of unverified addresses. The signup generates zero mail or activation jobs. Funding and runner approval are handled separately by the operator. To run a funded cohort, use the existing configured pilot flow.
 
+## Stripe test seats
+
+Priced test cohorts snapshot the operator's configured price at creation.
+Public status exposes the per-seat terms and aggregate test payment count.
+The original signup receipt exposes that member's payment state. The
+organizer can see each signup's test payment state.
+
+The portal reserves one seat before asking Stripe to create a session.
+Pending reservations and recorded test payments both count against the
+cohort's seat limit. The portal gives Stripe the reservation ID as the
+idempotency key and commits the session binding before returning a checkout
+URL. A bound reservation holds its seat until Stripe verifies payment or
+confirms expiry. Test payment records do not confirm a member or advance the
+cohort to the worker. [Stripe sandbox setup](../../docs/runbooks/friend-pilot.md#try-stripe-checkout-in-a-sandbox)
+
 ## Worker functions
 
 Use the job ID as the durable identity and supply the current lease token with each mutation. A false result means the transition did not apply. The worker owns the provider calls, scoped key management, and mail delivery.

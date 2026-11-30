@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import type { Cohort, Offering, Organizer } from "../../lib/cohort-pilot";
-import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem } from "./pilot-client";
+import type { Cohort, Offering, Organizer, TestCheckoutPrice } from "../../lib/cohort-pilot";
+import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem, testPriceLabel } from "./pilot-client";
 
 function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   const [creating, setCreating] = useState(false);
@@ -67,18 +67,24 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   );
 }
 
-function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
+function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, onCreate }: {
   ownerId: string;
   offerings: Offering[];
   recruitingOnly?: boolean;
+  testCheckoutPrices?: Record<number, TestCheckoutPrice>;
   onCreate: (cohort: Cohort) => void;
 }) {
   const [selectedModel, setSelectedModel] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [seats, setSeats] = useState("1");
+  const [selectedDuration, setSelectedDuration] = useState(0);
+  const [testCheckout, setTestCheckout] = useState(false);
   const requestId = useRef<string | null>(null);
   const offering = offerings.find(({ model }) => model === selectedModel) ?? offerings[0];
+  const duration = offering?.durationOptionsSeconds.includes(selectedDuration)
+    ? selectedDuration : offering?.durationOptionsSeconds[0];
+  const price = duration && offering.joinWindowSeconds >= 60 * 60 ? testCheckoutPrices?.[duration] : undefined;
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -96,6 +102,7 @@ function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
         durationSeconds: Number(fields.get("duration")),
         memberCount: Number(fields.get("seats")),
         concurrency: Number(fields.get("concurrency")),
+        ...(fields.get("checkoutMode") === "stripe-test" && { checkoutMode: "stripe-test" }),
       });
       onCreate(cohort);
     } catch (cause) {
@@ -111,20 +118,41 @@ function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
   return (
     <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create} aria-busy={saving}
         onChange={() => { requestId.current = null; }}>
-      {recruitingOnly && <p>Share a signup link to see who’s interested. Your group can arrange funding separately.</p>}
+      {recruitingOnly && !testCheckout && <p>Share a signup link to see who’s interested. Your group can arrange funding separately.</p>}
       <div className="pilot-field">
         <label htmlFor="pilot-model">Model</label>
-        <select id="pilot-model" name="model" value={offering.model} onChange={(event) => { setSelectedModel(event.currentTarget.value); setSeats("1"); }}>
+        <select id="pilot-model" name="model" value={offering.model} onChange={(event) => {
+          setSelectedModel(event.currentTarget.value);
+          setSelectedDuration(0);
+          setSeats("1");
+          setTestCheckout(false);
+        }}>
           {offerings.map(({ model }) => <option key={model}>{model}</option>)}
         </select>
       </div>
       <div className="pilot-field" key={offering.model + "-duration"}>
         <label htmlFor="pilot-duration">Duration</label>
-        <select id="pilot-duration" name="duration" aria-describedby="pilot-duration-help">
+        <select id="pilot-duration" name="duration" value={duration} aria-describedby="pilot-duration-help" onChange={(event) => {
+          setSelectedDuration(Number(event.currentTarget.value));
+          setTestCheckout(false);
+        }}>
           {offering.durationOptionsSeconds.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
         </select>
-        <p className="small" id="pilot-duration-help">{recruitingOnly ? "Planned access window after funding and capacity are approved." : "Time starts when access is ready."}</p>
+        <p className="small" id="pilot-duration-help">{testCheckout ? "Planned cohort duration."
+          : recruitingOnly ? "Planned access window after funding and capacity are approved." : "Time starts when access is ready."}</p>
       </div>
+      {price && (
+        <div className="pilot-field">
+          <label htmlFor="pilot-payment">Seat payment</label>
+          <select id="pilot-payment" name="checkoutMode" value={testCheckout ? "stripe-test" : ""} onChange={(event) => {
+            setTestCheckout(event.currentTarget.value === "stripe-test");
+          }} aria-describedby={testCheckout ? "pilot-payment-help" : undefined}>
+            <option value="">{recruitingOnly ? "Arrange funding separately" : "Existing funded pilot"}</option>
+            <option value="stripe-test">Stripe test checkout</option>
+          </select>
+          {testCheckout && <p id="pilot-payment-help" className="small">{testPriceLabel(price)} per test seat. This cohort is for checkout testing only.</p>}
+        </div>
+      )}
       <div className="pilot-fields-pair" key={offering.model + "-limits"}>
         <div className="pilot-field">
           <label htmlFor="pilot-seats">Seats</label>
@@ -147,7 +175,8 @@ function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
 }
 
 function CohortDetails({ cohort }: { cohort: Cohort }) {
-  const recruiting = cohort.fundingApproved === false;
+  const testCheckout = cohort.testCheckout;
+  const recruiting = cohort.fundingApproved === false && !testCheckout;
   return (
     <div className="pilot-detail">
       <section className="panel" aria-labelledby="pilot-cohort-heading">
@@ -166,14 +195,16 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
-          <h2 id="pilot-members-heading">{recruiting ? "Interested members" : "Who’s coming?"}</h2>
+          <h2 id="pilot-members-heading">{recruiting ? "Interested members" : testCheckout ? "Test seat signups" : "Who’s coming?"}</h2>
           <table className="pilot-members">
-            <thead><tr><th scope="col">Email address</th><th scope="col">Confirmation</th></tr></thead>
+            <thead><tr><th scope="col">Email address</th><th scope="col">{testCheckout ? "Test payment" : "Confirmation"}</th></tr></thead>
             <tbody>
               {cohort.members.map((member) => (
                 <tr key={member.id}>
                   <td>{member.email}</td>
-                  <td>{member.confirmedAt ? <DateTime value={member.confirmedAt} /> : recruiting ? "Unverified" : "Pending"}</td>
+                  <td>{testCheckout
+                    ? member.testPaymentState === "paid" ? "Recorded" : member.testPaymentState === "pending" ? "Pending" : "Awaiting checkout"
+                    : member.confirmedAt ? <DateTime value={member.confirmedAt} /> : recruiting ? "Unverified" : "Pending"}</td>
                 </tr>
               ))}
             </tbody>
@@ -276,7 +307,8 @@ export function OrganizerPortal() {
           ? <CohortDetails key={selected.id} cohort={selected} />
           : <section aria-labelledby="pilot-new-heading">
               <h2 className="pilot-new-heading" id="pilot-new-heading">New cohort</h2>
-              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly} onCreate={onCreate} />
+              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly}
+                testCheckoutPrices={organizer.testCheckoutPrices} onCreate={onCreate} />
             </section>}
       </div>
     </>
