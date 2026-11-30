@@ -6,7 +6,7 @@ import { flushSync } from "react-dom";
 import type { Claim, Invite, Member } from "../../lib/cohort-pilot";
 import { CohortFacts, CopyValue, Intro, MemberView, canJoin, pilotAction, problem, useLinkToken } from "./pilot-client";
 
-type Signup = { invite: Invite; hasSignup: boolean };
+type Signup = { invite: Invite; hasSignup: boolean; statusPath: string };
 
 export function JoinPilot() {
   const link = useLinkToken("invite");
@@ -34,15 +34,15 @@ function SignupLink({ token }: { token?: string | null }) {
 
   useEffect(() => { void load(); }, [load]);
 
-  async function join(event: FormEvent<HTMLFormElement>) {
+  async function join(event: FormEvent<HTMLFormElement>, statusPath: string) {
     event.preventDefault();
     if (saving) return;
     const fields = new FormData(event.currentTarget);
     setSaving(true);
     setError("");
     try {
-      const member = await pilotAction<Member>("join", { token, email: fields.get("email") });
-      window.location.assign("/status/" + member.cohortId);
+      await pilotAction<Member>("join", { token, email: fields.get("email") });
+      window.location.assign(statusPath);
     } catch (cause) {
       setError(problem(cause));
     } finally {
@@ -72,10 +72,10 @@ function SignupLink({ token }: { token?: string | null }) {
           </section>
           {signup.hasSignup ? (
             <section className="panel" aria-label="Your signup">
-              <a className="pilot-button" href={"/status/" + signup.invite.id}>View signup status</a>
+              <a className="pilot-button" href={signup.statusPath}>View signup status</a>
             </section>
           ) : open ? (
-            <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={join} aria-busy={saving}>
+            <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={(event) => join(event, signup.statusPath)} aria-busy={saving}>
               <div className="pilot-field">
                 <label htmlFor="signup-email">Email address</label>
                 <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required aria-describedby="signup-email-help" />

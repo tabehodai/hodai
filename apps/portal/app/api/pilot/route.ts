@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
+import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import type { Cohort, Invite, Member, Offering } from "../../../lib/cohort-pilot";
 import {
   authenticateOrganizer,
@@ -75,7 +76,8 @@ async function input(request: Request): Promise<Record<string, unknown> | null> 
 }
 
 function shareLink(cohort: PrivateCohort): Cohort {
-  return { ...cohort, inviteUrl: pilotOrigin() + "/join#invite=" + inviteToken(cohort.id) };
+  const origin = pilotOrigin();
+  return { ...cohort, inviteUrl: origin + cohortLinkPrefix(origin) + "/join#invite=" + inviteToken(cohort.id) };
 }
 
 function boundedInteger(value: unknown) {
@@ -109,7 +111,7 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   return reply(shareLink(created), 201);
 }
 
-async function inviteRequest(request: NextRequest, body: Record<string, unknown>) {
+async function inviteRequest(request: NextRequest, body: Record<string, unknown>, origin: string) {
   const { token, email } = body;
   if (typeof token !== "string" || !TOKEN.test(token)) return fail("This signup link is unavailable.", 404);
 
@@ -119,7 +121,8 @@ async function inviteRequest(request: NextRequest, body: Record<string, unknown>
   const seed = memberSeed(request);
   if (body.action === "invite") {
     const hasSignup = seed && (submittedSignup(request, invite.id, seed) || await findMember(seed, invite.id));
-    const response = reply({ invite, hasSignup: Boolean(hasSignup) });
+    const statusPath = cohortLinkPrefix(origin) + "/status/" + invite.id;
+    const response = reply({ invite, hasSignup: Boolean(hasSignup), statusPath });
     if (!seed) issueMemberSeed(response);
     return response;
   }
@@ -147,7 +150,8 @@ export async function POST(request: NextRequest) {
   if (rejected) return rejected;
 
   try {
-    if (!matchesPortalOrigin(request, pilotOrigin())) return fail("Open the pilot portal to continue.", 403);
+    const origin = request.headers.get("origin");
+    if (!origin || !matchesPortalOrigin(request, pilotOrigin())) return fail("Open the pilot portal to continue.", 403);
     if (request.headers.get("content-type") !== "application/json") return fail("Open the pilot portal to continue.", 415);
 
     const body = await input(request);
@@ -171,7 +175,7 @@ export async function POST(request: NextRequest) {
         return await organizerRequest(request, body);
       case "invite":
       case "join":
-        return await inviteRequest(request, body);
+        return await inviteRequest(request, body, origin);
       case "member": {
         const seed = memberSeed(request);
         const { cohortId } = body;

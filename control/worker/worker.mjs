@@ -1,5 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 
+import { cohortLinkPrefix } from "../cohorts/link-paths.mjs";
+
 export const PILOT_MODEL = "swift-flash-next-cohort";
 const LEASE_SECONDS = 180;
 const MAX_SEATS = 4;
@@ -260,7 +262,7 @@ export function createWorker({ store, runner, gateway, mail, sealCredential, con
     }
 
     const path = confirmation ? "/confirm#confirm=" : "/access#claim=";
-    const link = config.portalOrigin + path + encodeURIComponent(token);
+    const link = config.portalOrigin + cohortLinkPrefix(config.portalOrigin) + path + encodeURIComponent(token);
     const subject = confirmation ? "Confirm your tabehodai pilot seat" : "Your tabehodai pilot is ready";
     const text = confirmation
       ? `Confirm this email address to take a seat in the tabehodai pilot.\n\n${link}\n\nThis link expires at ${job.validUntil}.\n`
