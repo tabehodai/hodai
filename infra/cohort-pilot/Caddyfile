@@ -79,7 +79,7 @@ http://{$TABEHODAI_PUBLIC_HOST:tabehod.ai}:18308 {
 
 	@landing {
 		method GET HEAD
-		path / /site.css
+		path / /site.css /tabehodai.svg
 	}
 	handle @landing {
 		import https_pages {$TABEHODAI_PUBLIC_HOST:tabehod.ai} landing_pages
@@ -98,6 +98,14 @@ http://{$TABEHODAI_PUBLIC_HOST:tabehod.ai}:18308 {
 
 http://{$TABEHODAI_PILOT_HOST:pilot.tabehod.ai}:18308 {
 	bind 127.0.0.1
+
+	@logo {
+		method GET HEAD
+		path /tabehodai.svg
+	}
+	handle @logo {
+		import https_pages {$TABEHODAI_PILOT_HOST:pilot.tabehod.ai} landing_pages
+	}
 
 	@pages {
 		method GET HEAD
