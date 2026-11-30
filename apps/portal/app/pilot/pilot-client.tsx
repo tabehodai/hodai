@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { CohortState, Invite, Member, TestCheckoutPrice } from "../../lib/cohort-pilot";
+import type { CohortState, FriendSignupStatus, Invite, Member, TestCheckoutPrice } from "../../lib/cohort-pilot";
 
 export class PilotError extends Error {
   constructor(message: string, public status: number) {
@@ -109,17 +109,23 @@ function accessExpired(cohort: AccessWindow) {
 }
 
 export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow & Pick<Invite, "fundingApproved" | "testCheckout"> }) {
-  const { label, className } = cohort.state === "open" && !canJoin(cohort)
+  const { label, className } = accessExpired(cohort)
+    ? { label: "Access ended", className: "unknown" }
+    : cohort.state !== "open" ? statusLabels[cohort.state]
+    : !canJoin(cohort)
     ? { label: "Signup closed", className: "unknown" }
     : cohort.testCheckout
       ? { label: "Stripe test checkout", className: "pending" }
       : cohort.fundingApproved === false
       ? { label: "Recruiting", className: "pending" }
-      : statusLabels[accessExpired(cohort) ? "ending" : cohort.state];
+        : statusLabels.open;
   return <span className={`status ${className ?? "unknown"}`}>{label}</span>;
 }
 
-export function CohortFacts({ cohort }: { cohort: Omit<Invite, "id"> }) {
+export function CohortFacts({ cohort, progress }: {
+  cohort: Omit<Invite, "id">;
+  progress?: Pick<FriendSignupStatus, "interestCount">;
+}) {
   const checkout = cohort.testCheckout;
   const recruiting = cohort.fundingApproved === false && !checkout;
   return (
@@ -129,13 +135,21 @@ export function CohortFacts({ cohort }: { cohort: Omit<Invite, "id"> }) {
       <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{checkout
         ? `${checkout.paidCount} of ${cohort.memberCount} test payments recorded`
         : recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
+      {recruiting && progress?.interestCount !== undefined && (
+        <div><dt>Interest signups</dt><dd>{progress.interestCount}</dd></div>
+      )}
       {checkout && <div><dt>Test price per seat</dt><dd>{testPriceLabel(checkout)}</dd></div>}
       <div><dt>{recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
-      {cohort.state === "open" && (
+      {progress ? (
+        <div><dt>Signup deadline</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
+      ) : cohort.state === "open" && (
         <div><dt>{canJoin(cohort) ? "Signup closes" : "Signup closed"}</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
       )}
+      {progress && cohort.startsAt && (
+        <div><dt>Access started</dt><dd><DateTime value={cohort.startsAt} /></dd></div>
+      )}
       {cohort.expiresAt && (
-        <div><dt>Access ends</dt><dd><DateTime value={cohort.expiresAt} /></dd></div>
+        <div><dt>{progress ? "Access deadline" : "Access ends"}</dt><dd><DateTime value={cohort.expiresAt} /></dd></div>
       )}
     </dl>
   );
@@ -177,17 +191,17 @@ export function CopyValue({ label, value }: { label: string; value: string }) {
 
 function memberLabel(member: Member) {
   if (member.testPaymentState === "paid") return "Test payment recorded";
-  if (member.state === "ended" || accessExpired(member)) return "This cohort has ended";
+  if (member.state === "ended") return "This cohort has ended";
+  if (accessExpired(member)) return "Access has ended";
   if (member.state === "failed") return "This cohort is unavailable";
   if (member.state === "ending") return "This cohort is ending";
-  if (member.state === "open" && !canJoin(member)) return "Signups are closed";
-  if (member.testCheckout) return member.testPaymentState === "pending" ? "Test checkout pending" : "Your test checkout";
+  if (member.testPaymentState === "pending") return "Test checkout pending";
+  if (member.testCheckout) return canJoin(member) ? "Your test checkout" : "Signups are closed";
   if (member.fundingApproved === false) return "Interest registered";
   if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
   if (member.state === "active") return "Access is ready";
-  if (!member.confirmedAt && member.state !== "open") return "Signups are closed";
-  if (!member.confirmedAt) return "Check your email to confirm";
-  return statusLabels[member.state].label;
+  if (member.confirmedAt) return "Your seat is confirmed";
+  return canJoin(member) ? "Check your email to confirm" : "Signups are closed";
 }
 
 function memberDetail(member: Member) {
@@ -201,10 +215,15 @@ function memberDetail(member: Member) {
     if (!canStartTestCheckout(member)) return "The window for new test checkouts has closed.";
     return "Try checkout with a Stripe test card. This seat is for checkout testing only.";
   }
-  if (accessExpired(member) || (member.state === "open" && !canJoin(member))) return null;
-  if (member.fundingApproved === false) return "Your organizer can see your signup. Access depends on funding and available capacity.";
+  if (accessExpired(member) || member.state === "ending" || member.state === "ended" || member.state === "failed") return null;
+  if (member.fundingApproved === false) return canJoin(member)
+    ? "Your organizer can see your signup. Access depends on funding and available capacity."
+    : "Your organizer can see your signup.";
+  if (member.state === "open" && !canJoin(member)) {
+    return member.confirmedAt ? "Signup closed before all seats were confirmed." : null;
+  }
   if (!member.confirmedAt && member.state === "open") return "Open the confirmation link in your email to claim a seat. Pending signups don’t hold a seat.";
-  if (member.state === "open") return "Your email is confirmed. The cohort moves forward when all seats are confirmed.";
+  if (member.state === "open") return "The cohort moves forward when all seats are confirmed.";
   if (member.state === "queued" || member.state === "starting") {
     return member.confirmedAt ? "We’ll email your private key link when access is ready." : "All seats have been confirmed.";
   }
@@ -214,13 +233,17 @@ function memberDetail(member: Member) {
   return member.deliveryState === "sent" ? "Open the private key link in your email." : "Your private key link will arrive by email.";
 }
 
-export function MemberView({ member, children }: { member: Member; children?: ReactNode }) {
+export function MemberView({ member, children }: { member: FriendSignupStatus; children?: ReactNode }) {
   const detail = memberDetail(member);
   return (
     <>
       <Intro title={memberLabel(member)}>{detail}</Intro>
-      <section className="panel pilot-card" aria-label="Cohort status">
-        <CohortFacts cohort={member} />
+      <section className="panel pilot-card" aria-labelledby="cohort-progress">
+        <div className="pilot-detail-heading">
+          <h2 id="cohort-progress">Cohort progress</h2>
+          <CohortStatus cohort={member} />
+        </div>
+        <CohortFacts cohort={member} progress={member} />
         {children}
       </section>
     </>

@@ -36,6 +36,10 @@ Call the functions with bound parameters from the server. The portal authenticat
 
 Status contains `id`, `model`, `durationSeconds`, `memberCount`, `concurrency`, `state`, `fundingApproved`, `joinExpiresAt`, `startsAt`, `expiresAt`, `joinedCount` and `confirmedCount`. Private status also contains `attentionCode` and `members` with `id`, `email` and `confirmedAt`. Receipt status uses `cohortId` in place of `id` and includes `confirmedAt`, `claimedAt` and `deliveryState`. Times are ISO strings or null. Delivery state is `pending`, `sent`, `needs_attention` or null. Cohort state is `open`, `queued`, `starting`, `active`, `ending`, `ended` or `failed`.
 
+For closed recruiting cohorts, a receipt lookup at Read Committed waits for
+admitted signups to settle and marks the result with `joinedCountSettled`.
+The portal uses this marker to decide when it can show the final interest total.
+
 A missing or inaccessible status returns null. Mutation errors use `TH400` for invalid input, `TH404` for unknown invite, `TH409` for a conflict or signup limit, `TH410` for closed signup and `TH422` for an unsupported offer.
 
 Funded pilot organizers arrange funding outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.

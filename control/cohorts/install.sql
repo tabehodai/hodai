@@ -666,12 +666,33 @@ AS $body$
 $body$;
 
 CREATE OR REPLACE FUNCTION member_status(text)
-RETURNS jsonb LANGUAGE sql SECURITY DEFINER
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
-  SELECT receipt_status(c, m)
-  FROM members m JOIN cohorts c ON c.id = m.cohort_id
-  WHERE valid_hash($1) AND m.receipt_hash = $1
+DECLARE
+  m members%ROWTYPE;
+  c cohorts%ROWTYPE;
+BEGIN
+  SELECT * INTO m FROM members WHERE valid_hash($1) AND receipt_hash = $1;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  -- A join admitted before the deadline can still be writing. Wait for the
+  -- cohort lock, then count in a fresh read-committed snapshot.
+  IF current_setting('transaction_isolation') = 'read committed' THEN
+    SELECT * INTO c FROM cohorts
+    WHERE id = m.cohort_id AND NOT funding_approved AND join_expires_at <= statement_timestamp()
+      AND NOT EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = m.cohort_id)
+    FOR SHARE;
+    IF FOUND THEN
+      RETURN receipt_status(c, m) || '{"joinedCountSettled":true}'::jsonb;
+    END IF;
+  END IF;
+
+  SELECT * INTO c FROM cohorts WHERE id = m.cohort_id;
+  RETURN CASE WHEN FOUND THEN receipt_status(c, m) ELSE NULL END;
+END
 $body$;
 
 CREATE OR REPLACE FUNCTION join_cohort(text, text, text)

@@ -4,8 +4,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 
 import { cohortLinkPrefix } from "../../../../control/cohorts/link-paths.mjs";
-import type { Claim, Invite, Member } from "../../lib/cohort-pilot";
-import { CohortFacts, CopyValue, Intro, MemberView, canJoin, canStartTestCheckout, pilotAction, problem, useLinkToken } from "./pilot-client";
+import type { Claim, FriendSignupStatus, Invite, Member } from "../../lib/cohort-pilot";
+import { CohortFacts, CopyValue, DateTime, Intro, MemberView, PilotError, canJoin, canStartTestCheckout, pilotAction, problem, useLinkToken } from "./pilot-client";
 
 type Signup = { invite: Invite; hasSignup: boolean };
 
@@ -105,7 +105,7 @@ function SignupLink({ token }: { token?: string | null }) {
 }
 
 export function SignupStatus({ cohortId }: { cohortId: string }) {
-  const [member, setMember] = useState<Member | null>(null);
+  const [snapshot, setSnapshot] = useState<{ member: FriendSignupStatus; checkedAt: string } | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
@@ -114,8 +114,10 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
     setError("");
     setLoading(true);
     try {
-      setMember(await pilotAction<Member>("member", { cohortId }));
+      const member = await pilotAction<FriendSignupStatus>("member", { cohortId });
+      setSnapshot({ member, checkedAt: new Date().toISOString() });
     } catch (cause) {
+      if (cause instanceof PilotError && (cause.status === 401 || cause.status === 404)) setSnapshot(null);
       setError(problem(cause));
     } finally {
       setLoading(false);
@@ -130,7 +132,9 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
     setCheckoutBusy(true);
     try {
       if (cancel) {
-        setMember(await pilotAction<Member>("cancel-checkout", { cohortId }));
+        const member = await pilotAction<Member | null>("cancel-checkout", { cohortId });
+        if (member) setSnapshot({ member, checkedAt: new Date().toISOString() });
+        else await load();
       } else {
         const { url } = await pilotAction<{ url: string }>("checkout", { cohortId });
         window.location.assign(url);
@@ -144,7 +148,8 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
 
   const refresh = <button className="secondary" onClick={load} disabled={loading || checkoutBusy}>{loading ? "Refreshing…" : "Refresh status"}</button>;
 
-  if (member) {
+  if (snapshot?.member.cohortId === cohortId) {
+    const { member, checkedAt } = snapshot;
     const checkoutPending = member.testPaymentState === "pending";
     const canCheckout = member.testCheckout && member.testCheckoutEnabled && (checkoutPending
       ? canJoin(member)
@@ -166,6 +171,7 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
             {refresh}
             {error && <p className="error" role="alert">{error}</p>}
           </div>
+          <p className="small">Last checked <DateTime value={checkedAt} /></p>
         </MemberView>
       </div>
     );

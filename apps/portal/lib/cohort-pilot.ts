@@ -64,6 +64,8 @@ export type Member = CohortFacts & {
   testPaymentState?: TestPaymentState;
 };
 
+export type FriendSignupStatus = Member & { interestCount?: number };
+
 export type Organizer = {
   ownerId: string;
   handle: string;

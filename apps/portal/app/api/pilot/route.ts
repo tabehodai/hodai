@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
-import type { Cohort, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
+import type { Cohort, FriendSignupStatus, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
 import {
   inviteToken,
   issueMemberSeed,
@@ -23,10 +23,10 @@ import { guardPilotIngress, withOrganizerAuth } from "../../../lib/pilot-ingress
 import { cancelStripeTestCheckout, startStripeTestCheckout, stripeTestConfig } from "../../../lib/stripe-test-checkout";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
-type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
+type PublicRecord<T> = T & Pick<Cohort, "joinedCount"> & { joinedCountSettled?: boolean };
 
 function publicRecord<T extends Invite | Member>(value: PublicRecord<T>) {
-  const { joinedCount: _, ...safe } = value;
+  const { joinedCount: _, joinedCountSettled: __, ...safe } = value;
   return safe;
 }
 
@@ -37,8 +37,12 @@ async function findInvite(token: string) {
 
 async function findMember(seed: string, cohortId: string) {
   const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
-  if (member?.testCheckout) member.testCheckoutEnabled = Boolean(stripeTestConfig());
-  return member && publicRecord(member);
+  if (!member) return null;
+  const status: FriendSignupStatus = publicRecord(member);
+  if (status.testCheckout) status.testCheckoutEnabled = Boolean(stripeTestConfig());
+  // A changing count would reveal whether a submitted address was already on the list.
+  if (member.joinedCountSettled) status.interestCount = member.joinedCount;
+  return status;
 }
 
 function reply(data: unknown, status = 200) {
