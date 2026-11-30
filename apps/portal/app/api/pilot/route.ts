@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
-import type { Cohort, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
+import type { Cohort, FriendSignupStatus, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
 import {
   inviteToken,
   issueMemberSeed,
@@ -38,7 +38,7 @@ async function findInvite(token: string) {
 async function findMember(seed: string, cohortId: string) {
   const member = await cohortQuery<PublicRecord<Member> | null>("member_status($1::text)", [receiptHash(seed, cohortId)]);
   if (member?.testCheckout) member.testCheckoutEnabled = Boolean(stripeTestConfig());
-  return member && publicRecord(member);
+  return member;
 }
 
 function reply(data: unknown, status = 200) {
@@ -166,7 +166,8 @@ async function checkoutRequest(request: NextRequest, body: Record<string, unknow
   try {
     if (body.action === "cancel-checkout") {
       await cancelStripeTestCheckout(config, receipt);
-      return reply(await findMember(seed, cohortId));
+      const updated = await findMember(seed, cohortId);
+      return reply(updated && publicRecord(updated));
     }
     // POST already verified this origin against the configured public hosts.
     const origin = request.headers.get("origin") ?? pilotOrigin();
@@ -239,8 +240,16 @@ export async function POST(request: NextRequest) {
         const seed = memberSeed(request);
         const { cohortId } = body;
         if (seed && typeof cohortId === "string" && UUID.test(cohortId)) {
+          const checkedAt = Date.now();
           const member = await findMember(seed, cohortId);
-          if (member) return reply(member);
+          if (member) {
+            const status: FriendSignupStatus = publicRecord(member);
+            // A changing count would reveal whether a submitted address was already on the list.
+            if (member.fundingApproved === false && !member.testCheckout && Date.parse(member.joinExpiresAt) <= checkedAt) {
+              status.interestCount = member.joinedCount;
+            }
+            return reply(status);
+          }
 
           // A duplicate-address signup still gets a pending view. It never sees
           // the other receipt's confirmation, delivery, or claim state.
