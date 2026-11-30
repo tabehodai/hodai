@@ -215,7 +215,13 @@ test("Stripe test checkout serializes the last seat and requires a bound matchin
   const returnUrl = `https://tabehod.ai/status/${cohort.id}`;
   await query(null, `INSERT INTO tabehodai_cohort.stripe_test_prices (duration_seconds, currency, amount_minor)
     VALUES (3600, 'usd', ${amount})`);
-  await web("create_stripe_test_cohort", owner, cohort.id, model, 3600, 1, 1, cohort.invitation);
+  const createTestCohort = () => web("create_stripe_test_cohort", owner, cohort.id, model, 3600, 1, 1, cohort.invitation);
+  await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 32 * 60");
+  await rejects(createTestCohort(), "TH422");
+  await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 60 * 60 - 1");
+  await rejects(createTestCohort(), "TH422");
+  await query(null, "UPDATE tabehodai_cohort.offer SET join_window_seconds = 60 * 60");
+  await createTestCohort();
   const alpha = address("alpha@example.test");
   const beta = address("beta@example.test");
   const reserve = (participant, target = returnUrl) => web("reserve_stripe_test_checkout", participant.receipt, target);

@@ -18,8 +18,9 @@ The operator can enable Stripe test checkout for particular durations. Apply
 `control/cohorts/install.sql` and add a row per supported duration to
 `tabehodai_cohort.stripe_test_prices`. Set its currency to `usd`, `eur`, or
 `gbp` and its per-seat amount in cents or pence. Use at least 50 minor units
-and set an offer signup window of at least 32 minutes. Each new cohort keeps
-the price that was offered when it was created.
+and set an offer signup window of at least one hour. Members can start a new
+test checkout until 32 minutes before signups close. Each new cohort keeps the
+price that was offered when it was created.
 
 In a Stripe sandbox, set a test API key with Checkout Session write access as
 `TABEHODAI_STRIPE_TEST_SECRET_KEY` in the portal's secret configuration. Add a

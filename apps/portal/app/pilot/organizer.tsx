@@ -84,7 +84,7 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutPrices, on
   const offering = offerings.find(({ model }) => model === selectedModel) ?? offerings[0];
   const duration = offering?.durationOptionsSeconds.includes(selectedDuration)
     ? selectedDuration : offering?.durationOptionsSeconds[0];
-  const price = duration && offering.joinWindowSeconds >= 32 * 60 ? testCheckoutPrices?.[duration] : undefined;
+  const price = duration && offering.joinWindowSeconds >= 60 * 60 ? testCheckoutPrices?.[duration] : undefined;
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

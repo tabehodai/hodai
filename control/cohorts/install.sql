@@ -343,7 +343,7 @@ BEGIN
 
   IF $9 THEN
     SELECT * INTO price FROM stripe_test_prices WHERE duration_seconds = $4;
-    IF NOT FOUND OR supported.join_window_seconds < 32 * 60 THEN
+    IF NOT FOUND OR supported.join_window_seconds < 60 * 60 THEN
       RAISE EXCEPTION USING ERRCODE = 'TH422', MESSAGE = 'Unavailable Stripe test checkout offer';
     END IF;
   END IF;
