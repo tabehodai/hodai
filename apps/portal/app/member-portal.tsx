@@ -50,10 +50,10 @@ export function MemberPortal() {
 
   if (!report) {
     return (
-      <>
+      <div className="narrow-view">
         <div className="intro">
-          <h1>Pilot access</h1>
-          <p>Check your usage, key limits and model availability.</p>
+          <h1>Member access</h1>
+          <p>Check your usage, request limits and model availability.</p>
         </div>
         <section className="panel login">
           <form action="/api/member" method="post" onSubmit={readUsage} aria-busy={loading}>
@@ -67,7 +67,7 @@ export function MemberPortal() {
             {error && <p className="error" role="alert">{error}</p>}
           </form>
         </section>
-      </>
+      </div>
     );
   }
 

@@ -77,9 +77,9 @@ export function DateTime({ value }: { value: string }) {
 }
 
 const statusLabels: Record<CohortState, { label: string; className?: string }> = {
-  open: { label: "Waiting for confirmations" },
-  queued: { label: "Waiting for capacity" },
-  starting: { label: "Starting" },
+  open: { label: "Waiting for confirmations", className: "pending" },
+  queued: { label: "Waiting for capacity", className: "pending" },
+  starting: { label: "Starting", className: "pending" },
   active: { label: "Ready", className: "serving" },
   ending: { label: "Ending" },
   ended: { label: "Ended" },
@@ -147,8 +147,10 @@ export function CopyValue({ label, value }: { label: string; value: string }) {
           onFocus={(event) => event.currentTarget.select()}
         />
       </label>
-      <button className="secondary pilot-copy" type="button" onClick={copy}>Copy {label.toLowerCase()}</button>
-      <span className="small" role="status">{feedback}</span>
+      <div className="copy-actions">
+        <button className="secondary" type="button" onClick={copy}>Copy {label.toLowerCase()}</button>
+        <span className="small" role="status">{feedback}</span>
+      </div>
     </div>
   );
 }

@@ -42,7 +42,7 @@ function SignupLink({ token }: { token?: string | null }) {
     setError("");
     try {
       const member = await pilotAction<Member>("join", { token, email: fields.get("email") });
-      window.location.assign("/pilot/status/" + member.cohortId);
+      window.location.assign("/status/" + member.cohortId);
     } catch (cause) {
       setError(problem(cause));
     } finally {
@@ -72,14 +72,14 @@ function SignupLink({ token }: { token?: string | null }) {
           </section>
           {signup.hasSignup ? (
             <section className="panel" aria-label="Your signup">
-              <a className="pilot-button" href={"/pilot/status/" + signup.invite.id}>View signup status</a>
+              <a className="pilot-button" href={"/status/" + signup.invite.id}>View signup status</a>
             </section>
           ) : open ? (
-            <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={join}>
+            <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={join} aria-busy={saving}>
               <div className="pilot-field">
                 <label htmlFor="signup-email">Email address</label>
-                <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required />
-                <p className="small">We’ll send a confirmation link to this address.</p>
+                <input id="signup-email" name="email" type="email" autoComplete="email" maxLength={254} required aria-describedby="signup-email-help" />
+                <p className="small" id="signup-email-help">We’ll send a confirmation link to this address.</p>
               </div>
               <div className="pilot-actions">
                 <button disabled={saving}>{saving ? "Joining…" : "Join pilot"}</button>
@@ -116,26 +116,28 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
 
   if (member) {
     return (
-      <MemberView member={member}>
-        <div className="pilot-actions">
-          {refresh}
-          {error && <p className="error" role="alert">{error}</p>}
-        </div>
-      </MemberView>
+      <div className="narrow-view">
+        <MemberView member={member}>
+          <div className="pilot-actions">
+            {refresh}
+            {error && <p className="error" role="alert">{error}</p>}
+          </div>
+        </MemberView>
+      </div>
     );
   }
   return (
-    <>
+    <div className="narrow-view">
       <Intro title="Your signup status" />
       {loading && <p role="status">Loading your signup status…</p>}
       {error && <section className="panel pilot-card"><p className="error" role="alert">{error}</p>{refresh}</section>}
-    </>
+    </div>
   );
 }
 
 export function ConfirmEmail() {
   const link = useLinkToken("confirm");
-  return <ConfirmationLink key={link?.generation} token={link?.token} />;
+  return <div className="narrow-view"><ConfirmationLink key={link?.generation} token={link?.token} /></div>;
 }
 
 function ConfirmationLink({ token }: { token?: string | null }) {
@@ -172,7 +174,7 @@ function ConfirmationLink({ token }: { token?: string | null }) {
 
 export function AccessPilot() {
   const link = useLinkToken("claim");
-  return <KeyLink key={link?.generation} token={link?.token} />;
+  return <div className="narrow-view"><KeyLink key={link?.generation} token={link?.token} /></div>;
 }
 
 function KeyLink({ token }: { token?: string | null }) {

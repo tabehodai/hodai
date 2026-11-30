@@ -3,13 +3,20 @@ import type { ReactNode } from "react";
 import { MODEL, type Availability } from "../lib/pilot";
 
 export function PortalHeader({ role, action }: {
-  role: "Member portal" | "Operator console" | "Cohort pilot";
+  role?: "Member portal" | "Operator console" | "Cohort pilot";
   action?: ReactNode;
 }) {
   return (
     <header className="masthead">
-      <div className="brand">tabehodai <span lang="ja">食べ放題</span></div>
-      <div className="masthead-actions"><span className="role">{role}</span>{action}</div>
+      {role === "Operator console" ? (
+        <>
+          <span className="brand">tabehodai</span>
+          <span className="role">{role}</span>
+        </>
+      ) : (
+        <a className="brand" href="/" aria-label="Tabehodai home">tabehodai</a>
+      )}
+      {action && <nav className="masthead-actions" aria-label={role ?? "Portal navigation"}>{action}</nav>}
     </header>
   );
 }
