@@ -8,6 +8,7 @@ User=tabehodai-web
 WorkingDirectory=/opt/tabehodai/apps/portal
 Environment=NODE_ENV=production
 Environment=NEXT_TELEMETRY_DISABLED=1
+Environment=TABEHODAI_PILOT_INGRESS=cloudflare
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/tabehodai-cohort/web.env
 ExecStart=/usr/bin/env node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 18300

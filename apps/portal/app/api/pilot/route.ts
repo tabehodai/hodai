@@ -18,6 +18,7 @@ import {
   UUID,
 } from "../../../lib/cohort-session";
 import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
+import { guardPilotIngress } from "../../../lib/pilot-ingress";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
 type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
@@ -141,6 +142,8 @@ function dbCode(error: unknown): string {
 
 export async function POST(request: NextRequest) {
   if (!pilotEnabled()) return fail("The cohort pilot is unavailable.", 404);
+  const rejected = guardPilotIngress(request);
+  if (rejected) return rejected;
 
   try {
     if (request.headers.get("origin") !== pilotOrigin()) return fail("Open the pilot portal to continue.", 403);

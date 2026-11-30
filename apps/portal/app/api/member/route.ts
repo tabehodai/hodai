@@ -1,5 +1,6 @@
 import { isMemberPortal, origin, sha256 } from "../../../lib/config";
 import { checkMemberKey, publicApiBase, servingAvailability } from "../../../lib/gateway";
+import { guardPilotIngress } from "../../../lib/pilot-ingress";
 import { memberSnapshot } from "../../../lib/store";
 
 const KEY = /^sk-[a-zA-Z0-9_-]{22,256}$/;
@@ -38,6 +39,8 @@ async function readKey(request: Request) {
 
 export async function POST(request: Request) {
   if (!isMemberPortal()) return reply({ error: "Member portal unavailable." }, 404);
+  const rejected = guardPilotIngress(request);
+  if (rejected) return rejected;
 
   try {
     if (request.headers.get("origin") !== origin(process.env.TABEHODAI_PORTAL_ORIGIN)) {
