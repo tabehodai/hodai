@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+
+set +x
+set -euo pipefail
+
+readonly repo=nvidia/Qwen3.8-27B-NVFP4-QAD
+readonly revision=cd46ab575a5a687f0bc3e54251016fc2cc1a6aef
+readonly model="$repo@$revision"
+readonly image=docker.io/lmsysorg/sglang@sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5
+readonly context=32768
+readonly url=http://127.0.0.1:30000
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+read_key() {
+    if ! IFS= read -r api_key || ! [[ $api_key =~ ^[[:xdigit:]]{64}$ ]]; then
+        fail "Supply a 64-digit hex API key on stdin."
+    fi
+    export -n api_key
+}
+
+request() {
+    printf 'Authorization: Bearer %s\n' "$api_key" |
+        curl -q -fsS --noproxy '*' --max-time 90 --header @- "$@"
+}
+
+snapshot_checksums() (
+    cd -- "$snapshot" || exit
+    find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+)
+
+case "${1:-}" in
+    stage)
+        [[ $# = 2 ]] || fail "Usage: $0 stage CACHE_DIR"
+        mkdir -p -- "$2"
+        cache=$(realpath -e -- "$2")
+        repo_cache="$cache/models--${repo//\//--}"
+        snapshot="$repo_cache/snapshots/$revision"
+        export HF_ENDPOINT=https://huggingface.co HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+        hf download "$repo" --revision "$revision" --cache-dir "$cache"
+        hf cache verify "$repo" --revision "$revision" --cache-dir "$cache" \
+            --fail-on-missing-files --fail-on-extra-files
+        manifest=$(mktemp "$repo_cache/.hodai-checksums.XXXXXXXX")
+        trap 'rm -f -- "$manifest"' EXIT
+        snapshot_checksums > "$manifest"
+        mv -- "$manifest" "$repo_cache/hodai-$revision.sha256"
+        docker pull --platform linux/amd64 "$image"
+        ;;
+    serve)
+        [[ $# = 3 ]] || fail "Usage: $0 serve CACHE_DIR GPU_UUID < KEY_FILE"
+        [[ $(uname -sm) == 'Linux x86_64' ]] || fail "Linux x86_64 is required."
+        cache=$(realpath -e -- "$2")
+        repo_cache="$cache/models--${repo//\//--}"
+        snapshot="$repo_cache/snapshots/$revision"
+        manifest="$repo_cache/hodai-$revision.sha256"
+        [[ -s $manifest && -s $snapshot/model.safetensors.index.json ]] ||
+            fail "Stage the pinned model snapshot first."
+        gpu=$3
+        [[ $gpu =~ ^GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] ||
+            fail "Supply the UUID of the assigned GPU from nvidia-smi."
+        docker_version=$(docker version --format '{{.Server.Version}}')
+        if ! [[ $docker_version =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < 28 )); then
+            fail "Docker Engine 28 or newer is required for loopback publication."
+        fi
+        snapshot_checksums | cmp -s -- "$manifest" - ||
+            fail "The local snapshot differs from staging. Stage the pinned model again."
+
+        read_key
+        umask 077
+        config_dir=$(mktemp -d /var/tmp/hodai-qad.XXXXXXXX)
+        trap 'rm -f -- "$config_dir/auth.yaml"; rmdir -- "$config_dir"' EXIT
+        printf 'api-key: "%s"\n' "$api_key" > "$config_dir/auth.yaml"
+        unset api_key
+
+        docker run --rm --init --pull never --platform linux/amd64 --log-driver none \
+            --name hodai-qad-eval --network bridge --publish 127.0.0.1:30000:30000 \
+            --gpus "device=$gpu" --shm-size 8g \
+            --env HF_HUB_OFFLINE=1 \
+            --mount "type=bind,source=$repo_cache,target=/checkpoint,readonly" \
+            --mount "type=bind,source=$config_dir/auth.yaml,target=/run/hodai-auth.yaml,readonly" \
+            "$image" sglang serve --config /run/hodai-auth.yaml \
+            --model-path "/checkpoint/snapshots/$revision" --served-model-name "$model" \
+            --host 0.0.0.0 --port 30000 --tp-size 1 \
+            --context-length "$context" --max-running-requests 1 \
+            --reasoning-parser qwen3 --tool-call-parser qwen3_coder --log-level warning
+        ;;
+    check)
+        [[ $# = 1 ]] || fail "Usage: $0 check < KEY_FILE"
+        read_key
+        curl -q -fsS --noproxy '*' --max-time 10 "$url/health"
+        status=$(curl -q -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$url/v1/models")
+        [[ $status = 401 ]] || fail "Expected HTTP 401 without the API key, got $status."
+        request "$url/v1/models" |
+            jq -e --arg model "$model" --argjson context "$context" \
+                '.data | length == 1 and .[0].id == $model and .[0].max_model_len == $context' >/dev/null ||
+            fail "The model list does not match the pinned model and context."
+
+        payload=$(jq -nc --arg model "$model" '{
+            $model, temperature: 0, max_tokens: 512,
+            messages: [{role: "user", content: "Call echo_word with the word apricot."}],
+            tools: [{type: "function", function: {
+                name: "echo_word", description: "Echo one word.",
+                parameters: {type: "object", properties: {word: {type: "string"}}, required: ["word"]}
+            }}],
+            tool_choice: "auto"
+        }')
+        request "$url/v1/chat/completions" -H 'Content-Type: application/json' --data "$payload" |
+            jq -e --arg model "$model" '.model == $model and (.choices[0] | .finish_reason == "tool_calls"
+                and .message.tool_calls[0].function.name == "echo_word"
+                and (.message.tool_calls[0].function.arguments | fromjson) == {word: "apricot"})' >/dev/null ||
+            fail "The chat response did not return the pinned model and expected tool call."
+        printf 'Verified authenticated chat and a parsed tool call for %s.\n' "$model"
+        ;;
+    *)
+        fail "Usage: $0 {stage CACHE_DIR|serve CACHE_DIR GPU_UUID < KEY_FILE|check < KEY_FILE}"
+        ;;
+esac
