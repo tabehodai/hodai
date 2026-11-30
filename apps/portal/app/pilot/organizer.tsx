@@ -223,7 +223,7 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
-          <h2 id="pilot-members-heading">{recruiting ? "Interested members" : testCheckout ? "Test seat signups" : "Who’s coming?"}</h2>
+          <h2 id="pilot-members-heading">{recruiting ? "Interested friends" : testCheckout ? "Test seat signups" : "Who’s coming?"}</h2>
           <table className="pilot-members">
             <thead><tr><th scope="col">Email address</th><th scope="col">{testCheckout ? "Test payment" : "Confirmation"}</th></tr></thead>
             <tbody>
