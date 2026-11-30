@@ -1,0 +1,38 @@
+[
+  {
+    "id": "nenpi-export-coverage",
+    "repo": "nenpi",
+    "pr": "https://github.com/epsalmond/nenpi/pull/47",
+    "base": "2061f105ec0717b76b8d00a7f9ad28c206bba18a",
+    "fix": "0d9b97d4fb4251283824609a4cab11f5d7d47107",
+    "source": "src/nenpi/export.py",
+    "test_file": "tests/test_export.py",
+    "test": ["-m", "unittest", "-v", "tests.test_export.Export"],
+    "test_count": 31,
+    "brief": "Fix the Nenpi native analytics exporter when it has more than one configured account. If one account consumes the remaining classification budget on a reread, the other accounts must still contribute any available native accounting data. A configured source directory that is unavailable likewise must not block an available account. Report coverage as incomplete while any source or classification work is incomplete, keep partial classification retryable, and preserve the existing native scan limits and batch acknowledgement behavior. Make the fix in src/nenpi/export.py."
+  },
+  {
+    "id": "nenpi-resumed-rollouts",
+    "repo": "nenpi",
+    "pr": "https://github.com/epsalmond/nenpi/pull/42",
+    "base": "c60919baffb57c218c532dee89ee98ea11319d07",
+    "fix": "add956888999e8ed9938b352d08c5cd51a76dcd4",
+    "source": "src/nenpi/drain.py",
+    "test_file": "tests/test_drain.py",
+    "test": ["/regression_checks.py", "nenpi-resumed-rollouts"],
+    "test_count": 14,
+    "brief": "Fix Nenpi's Codex reports for bounded time ranges. A Codex rollout may be stored under the local day it opened and may receive activity several days later. The sessions and prompts commands must include in-range events from those rollouts and continue skipping genuinely stale files before parsing them. Also report cumulative attributed drain separately from peak usage in the windows command's text and JSON output. The JSON field should be attributed_drain_percent. Cumulative drain can exceed the peak when reported usage falls then rises in the same window. Make both changes in src/nenpi/drain.py."
+  },
+  {
+    "id": "ptpsim-pr-docs-base",
+    "repo": "ptpsim",
+    "pr": "https://github.com/epsalmond/ptpsim/pull/589",
+    "base": "4ee9c58c437d39fb9fb8e746e61f5519df802fc5",
+    "fix": "093541b1cac99f5301dea7003538021536231b4b",
+    "source": "ci/github-linux-changes.py",
+    "test_file": "ci/github-linux-changes.test.py",
+    "test": ["/regression_checks.py", "ptpsim-pr-docs-base"],
+    "test_count": 24,
+    "brief": "Fix the docs comparison base in ptpsim's hosted Linux job selector. GitHub Actions may test a merge checkout whose target branch moved beyond the base commit recorded in the PR event. Use the first parent of the checkout's two-parent merge for docs_base when its second parent matches the event's PR head. Otherwise retain the current fallback. Pass GITHUB_SHA through the CLI to selection, preserve job selection and commit-message lint range behavior, and retain push handling. Make the change in ci/github-linux-changes.py."
+  }
+]
