@@ -6,7 +6,7 @@ Install the schema into PostgreSQL as a database administrator.
 psql -X -f control/cohorts/install.sql
 ```
 
-The install leaves cohort creation disabled. The operator configures one offer. Choose durations supported by the worker's runner lease after allowing time for startup and teardown.
+The operator configures one offer for funded cohorts. Choose durations supported by the worker's runner lease after allowing time for startup and teardown. Registered organizers can recruit with those terms or, while the offer table is empty, the pilot's one-hour plan with up to four seats and a 24-hour signup window.
 
 ```sql
 INSERT INTO tabehodai_cohort.offer
@@ -14,7 +14,7 @@ INSERT INTO tabehodai_cohort.offer
 VALUES ('swift-flash-next-cohort', ARRAY[3600], 4, 4, 86400);
 ```
 
-Each confirmed member gets one concurrent request. The cohort's shared concurrency must equal its member count, up to four. One cohort can hold the dedicated runner at a time. Other cohorts can sign up while the runner is occupied and queue when they reach their target.
+Each confirmed member gets one concurrent request. The cohort's shared concurrency must equal its member count, up to four. One cohort can hold the dedicated runner at a time. Funded cohorts can sign up while the runner is occupied and queue when they reach their target.
 
 Use separate database logins for the portal and worker. Grant the portal `tabehodai_cohort_web` and the worker `tabehodai_cohort_worker`. Both roles can execute their functions and have no direct table access. Grant database connection access as needed. Configure the login roles to omit bind values from database logs. Keep mail addresses, token hashes, and encrypted credentials out of application logs.
 
@@ -24,21 +24,23 @@ Call the functions with bound parameters from the server. The portal authenticat
 
 | Function in `tabehodai_cohort` | Result |
 | --- | --- |
-| `offerings()` | Array with zero or one offer. An offer contains `model`, `durationOptionsSeconds`, `maxMembers`, `maxConcurrency` and `joinWindowSeconds`. |
-| `create_cohort(text, uuid, text, integer, integer, integer, text)` | Takes organizer ID, cohort ID, model, duration in seconds, seat count, shared concurrency and invite hash. Returns private status. Retrying with the same arguments returns the existing cohort. |
+| `offerings()`, `recruiting_offerings()` | Funded and recruiting terms respectively. An offer contains `model`, `durationOptionsSeconds`, `maxMembers`, `maxConcurrency` and `joinWindowSeconds`. |
+| `create_cohort(text, uuid, text, integer, integer, integer, text)`, `create_recruiting_cohort(text, uuid, text, integer, integer, integer, text)` | Takes organizer ID, cohort ID, model, duration in seconds, seat count, shared concurrency and invite hash. Returns private status. Retrying with the same arguments returns the existing cohort. |
 | `cohort_status(text, uuid)` | Private status by organizer ID and cohort ID. |
 | `list_cohorts(text)` | Array of private statuses for the organizer. |
 | `invite_status(text)` | Public status by unexpired invite hash. |
-| `join_cohort(text, text, text)` | Takes invite hash, email and receipt hash. Returns receipt status and enqueues verification for a new address. |
+| `join_cohort(text, text, text)` | Takes invite hash, email and receipt hash. Returns receipt status and enqueues verification for a new address in a funded cohort. |
 | `member_status(text)` | Receipt status by receipt hash. |
 | `confirm_contact(text)` | Admits the member by verification hash. Replaying a valid proof returns the same receipt status. An unknown or expired proof returns null. |
 | `redeem_claim(text)` | One-time access by claim hash. Returns `{cohortId, memberId, model, credential}` or null. Decrypt in the same transaction, then commit before returning the key. |
 
-Status contains `id`, `model`, `durationSeconds`, `memberCount`, `concurrency`, `state`, `joinExpiresAt`, `startsAt`, `expiresAt`, `joinedCount` and `confirmedCount`. Private status also contains `attentionCode` and `members` with `id`, `email` and `confirmedAt`. Receipt status uses `cohortId` in place of `id` and includes `confirmedAt`, `claimedAt` and `deliveryState`. Times are ISO strings or null. Delivery state is `pending`, `sent`, `needs_attention` or null. Cohort state is `open`, `queued`, `starting`, `active`, `ending`, `ended` or `failed`.
+Status contains `id`, `model`, `durationSeconds`, `memberCount`, `concurrency`, `state`, `fundingApproved`, `joinExpiresAt`, `startsAt`, `expiresAt`, `joinedCount` and `confirmedCount`. Private status also contains `attentionCode` and `members` with `id`, `email` and `confirmedAt`. Receipt status uses `cohortId` in place of `id` and includes `confirmedAt`, `claimedAt` and `deliveryState`. Times are ISO strings or null. Delivery state is `pending`, `sent`, `needs_attention` or null. Cohort state is `open`, `queued`, `starting`, `active`, `ending`, `ended` or `failed`.
 
 A missing or inaccessible status returns null. Mutation errors use `TH400` for invalid input, `TH404` for unknown invite, `TH409` for a conflict or signup limit, `TH410` for closed signup and `TH422` for an unsupported offer.
 
-The organizer collects funds outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition also queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.
+Funded pilot organizers arrange funding outside Tabehodai before sharing the link. A signup takes a confirmed seat when the member proves control of the email address. That admission transition queues activation when it fills the cohort. Each invite accepts up to four signup addresses per seat, with a minimum of eight in total. Each normalized address gets one verification job and up to three delivery attempts. Proof expires after 24 hours or when the invite expires, whichever comes first.
+
+Recruiting cohorts record interest and show the organizer a roster of unverified addresses. The signup generates zero mail or activation jobs. Funding and runner approval are handled separately by the operator. To run a funded cohort, use the existing configured pilot flow.
 
 ## Worker functions
 

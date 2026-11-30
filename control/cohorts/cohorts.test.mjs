@@ -149,6 +149,63 @@ test("organizer boundaries, invite expiry and bounded unverified signups", async
   assert.equal((await web("member_status", late.receipt)).confirmedAt, null);
 });
 
+test("unfunded recruitment records interest without mail or runner capacity", async () => {
+  await setup();
+  assert.deepEqual(await web("recruiting_offerings"), await web("offerings"));
+  await query(null, "DELETE FROM tabehodai_cohort.offer");
+  assert.deepEqual(await web("offerings"), []);
+  assert.deepEqual(await web("recruiting_offerings"), [
+    { model, durationOptionsSeconds: [3600], maxMembers: 4, maxConcurrency: 4, joinWindowSeconds: 86400 },
+  ]);
+
+  const organizer = "registered-organizer";
+  const cohort = { id: randomUUID(), invitation: hash(randomUUID()) };
+  const terms = [cohort.id, model, 3600, 2, 2, cohort.invitation];
+  await rejects(web("create_cohort", owner, ...terms), "TH422");
+  await rejects(web("create_recruiting_cohort", organizer, cohort.id, model, 60, 2, 2, cohort.invitation), "TH422");
+  await rejects(web("create_recruiting_cohort", organizer, cohort.id, model, 3600, 2, 3, cohort.invitation), "TH422");
+
+  const created = await web("create_recruiting_cohort", organizer, ...terms);
+  assert.equal(created.id, cohort.id);
+  assert.equal(created.fundingApproved, false);
+  assert.deepEqual(await web("create_recruiting_cohort", organizer, ...terms), created);
+  await rejects(web("create_cohort", organizer, ...terms), "TH409");
+  await rejects(web("create_recruiting_cohort", owner, ...terms), "TH409");
+  await rejects(query("web", "UPDATE tabehodai_cohort.cohorts SET funding_approved = true"), "42501");
+  await rejects(query("web", `SELECT tabehodai_cohort.insert_cohort(
+    '${organizer}', '${cohort.id}', '${model}', 3600, 2, 2, '${cohort.invitation}', true)`), "42501");
+  assert.equal(await web("cohort_status", owner, cohort.id), null);
+
+  const alpha = address("alpha@example.test");
+  const beta = address("beta@example.test");
+  const duplicate = address("ALPHA@example.test");
+  await join(cohort, alpha, beta, duplicate);
+  for (const participant of [alpha, beta]) {
+    const receipt = await web("member_status", participant.receipt);
+    assert.equal(receipt.fundingApproved, false);
+    assert.equal(receipt.confirmedAt, null);
+    assert.equal(receipt.deliveryState, null);
+    assert.equal(await web("confirm_contact", participant.verification), null);
+    assert.equal(await web("redeem_claim", participant.claim), null);
+  }
+  assert.equal(await web("member_status", duplicate.receipt), null);
+  assert.equal((await web("invite_status", cohort.invitation)).fundingApproved, false);
+  const status = await web("cohort_status", organizer, cohort.id);
+  assert.equal(status.joinedCount, 2);
+  assert.equal(status.confirmedCount, 0);
+  assert.deepEqual(new Set(status.members.map(({ email }) => email)), new Set([alpha.email, beta.email]));
+  assert.equal(status.state, "open");
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
+  assert.equal(await take(), null);
+  assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
+
+  await rejects(query(null, `UPDATE tabehodai_cohort.cohorts SET state = 'queued' WHERE id = '${cohort.id}'`), "23514");
+  // Even an erroneously inserted activation job cannot reserve the runner.
+  await query(null, `INSERT INTO tabehodai_cohort.jobs (cohort_id, kind) VALUES ('${cohort.id}', 'activate')`);
+  assert.equal(await take(), null);
+  assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
+});
+
 test("concurrent verified contacts create one activation and credentials are spent once", async () => {
   await setup();
   const cohort = await create();

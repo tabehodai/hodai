@@ -1,6 +1,6 @@
 # Friend cohort pilot
 
-An organizer creates a short inference cohort and shares its signup link. A seat counts when a member confirms their email. The final confirmation queues one start for the cohort. The worker verifies a chat completion through the gateway, then fixes the access deadline before issuing member keys.
+An organizer creates a short inference cohort and shares its signup link. For a funded pilot, a seat counts when a member confirms their email. The final confirmation queues one start for the cohort. The worker verifies a chat completion through the gateway, then fixes the access deadline before issuing member keys.
 
 ## Prepare the pilot
 
@@ -8,7 +8,11 @@ Use the host setup for the database, portal, worker, and HTTPS ingress. The orga
 
 Configure one offer for the dedicated `swift-flash-next-cohort` route. Allow up to four seats, with one concurrent request per seat. Choose durations that fit the approved runner allowance after startup and cleanup time. Reserve the billable capacity before enabling the worker's launch setting. Give the worker its scoped runner and gateway credentials and configure the approved SMTP sender. See the [cohort database setup](../../control/cohorts/README.md) and [worker setup](../../control/worker/README.md).
 
-## Run a cohort
+## Recruit friends
+
+Create an organizer account at `https://tabehod.ai/login`, choose the planned duration and seat count, and create a cohort. Share the signup link with your friends. Each signup records an unverified email address that appears in your organizer dashboard. Arrange funding separately with the pilot operator. The configured funded pilot flow below is used for approved access.
+
+## Run a funded cohort
 
 1. Choose **Sign in** on the homepage, choose the duration and seat count, and create the cohort. Copy the signup link and share it with the intended group.
 2. Members enter their own email addresses. Each member opens the confirmation email and selects **Confirm email**. Refresh the cohort status to see the confirmed seat count.

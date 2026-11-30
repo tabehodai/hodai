@@ -6,10 +6,11 @@ import type { Cohort, Offering, Organizer } from "../../lib/cohort-pilot";
 import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem } from "./pilot-client";
 
 function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
+  const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  async function signIn(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
     const form = event.currentTarget;
@@ -17,7 +18,10 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
     setError("");
     setSaving(true);
     try {
-      await pilotAction("sign-in", { ownerId: fields.get("ownerId"), password: fields.get("password") });
+      await pilotAction(creating ? "create-account" : "sign-in", {
+        ownerId: fields.get("ownerId"),
+        password: fields.get("password"),
+      });
       form.reset();
       await onSignIn();
     } catch (cause) {
@@ -27,20 +31,35 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
     }
   }
 
+  const label = creating ? "Create account" : "Sign in";
   return (
     <div className="narrow-view">
-      <Intro title="Sign in">Organize a pilot for your friends or check who’s confirmed a seat.</Intro>
-      <form method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={signIn} aria-busy={saving}>
+      <Intro title={label}>{creating
+        ? "Choose an organizer ID and password to manage your cohorts."
+        : "Organize a pilot for your friends or check who’s confirmed a seat."}</Intro>
+      <form key={label} method="post" action="/api/pilot" className="panel pilot-form sign-in" onSubmit={submit} aria-busy={saving}>
         <div className="pilot-field">
           <label htmlFor="organizer-id">Organizer ID</label>
-          <input id="organizer-id" name="ownerId" autoComplete="username" maxLength={64} required />
+          <input id="organizer-id" name="ownerId" autoComplete="username" autoCapitalize="none" spellCheck={false}
+            maxLength={creating ? 32 : 64} minLength={creating ? 3 : undefined}
+            aria-describedby={creating ? "organizer-id-help" : undefined} required />
+          {creating && <p className="small" id="organizer-id-help">
+            Use 3–32 lowercase letters, digits, underscores or hyphens. Start with a letter or digit.
+          </p>}
         </div>
         <div className="pilot-field">
           <label htmlFor="organizer-password">Password</label>
-          <input id="organizer-password" name="password" type="password" autoComplete="current-password" maxLength={160} required />
+          <input id="organizer-password" name="password" type="password" autoComplete={creating ? "new-password" : "current-password"}
+            maxLength={160} minLength={creating ? 15 : undefined}
+            aria-describedby={creating ? "organizer-password-help" : undefined} required />
+          {creating && <p className="small" id="organizer-password-help">Use at least 15 characters.</p>}
         </div>
         <div className="pilot-actions">
-          <button disabled={saving}>{saving ? "Signing in…" : "Sign in"}</button>
+          <button disabled={saving}>{saving ? (creating ? "Creating account…" : "Signing in…") : label}</button>
+          <button type="button" className="secondary" disabled={saving} onClick={() => {
+            setCreating(!creating);
+            setError("");
+          }}>{creating ? "Sign in" : "Create account"}</button>
           {error && <p className="error" role="alert">{error}</p>}
         </div>
       </form>
@@ -48,9 +67,10 @@ function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
   );
 }
 
-function CohortForm({ ownerId, offerings, onCreate }: {
+function CohortForm({ ownerId, offerings, recruitingOnly, onCreate }: {
   ownerId: string;
   offerings: Offering[];
+  recruitingOnly?: boolean;
   onCreate: (cohort: Cohort) => void;
 }) {
   const [selectedModel, setSelectedModel] = useState("");
@@ -91,6 +111,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
   return (
     <form method="post" action="/api/pilot" className="panel pilot-form" onSubmit={create} aria-busy={saving}
         onChange={() => { requestId.current = null; }}>
+      {recruitingOnly && <p>Share a signup link to see who’s interested. Your group can arrange funding separately.</p>}
       <div className="pilot-field">
         <label htmlFor="pilot-model">Model</label>
         <select id="pilot-model" name="model" value={offering.model} onChange={(event) => { setSelectedModel(event.currentTarget.value); setSeats("1"); }}>
@@ -102,7 +123,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
         <select id="pilot-duration" name="duration" aria-describedby="pilot-duration-help">
           {offering.durationOptionsSeconds.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
         </select>
-        <p className="small" id="pilot-duration-help">Time starts when access is ready.</p>
+        <p className="small" id="pilot-duration-help">{recruitingOnly ? "Planned access window after funding and capacity are approved." : "Time starts when access is ready."}</p>
       </div>
       <div className="pilot-fields-pair" key={offering.model + "-limits"}>
         <div className="pilot-field">
@@ -126,6 +147,7 @@ function CohortForm({ ownerId, offerings, onCreate }: {
 }
 
 function CohortDetails({ cohort }: { cohort: Cohort }) {
+  const recruiting = cohort.fundingApproved === false;
   return (
     <div className="pilot-detail">
       <section className="panel" aria-labelledby="pilot-cohort-heading">
@@ -134,6 +156,7 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
           <CohortStatus cohort={cohort} />
         </div>
         <CohortFacts cohort={cohort} />
+        {recruiting && <p>{cohort.joinedCount} {cohort.joinedCount === 1 ? "signup" : "signups"} so far. Access requires separate funding and available capacity.</p>}
         {cohort.attentionCode && <p className="error">This cohort needs operator attention.</p>}
       </section>
       {canJoin(cohort) && (
@@ -143,14 +166,14 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
-          <h2 id="pilot-members-heading">Who’s coming?</h2>
+          <h2 id="pilot-members-heading">{recruiting ? "Interested members" : "Who’s coming?"}</h2>
           <table className="pilot-members">
             <thead><tr><th scope="col">Email address</th><th scope="col">Confirmation</th></tr></thead>
             <tbody>
               {cohort.members.map((member) => (
                 <tr key={member.id}>
                   <td>{member.email}</td>
-                  <td>{member.confirmedAt ? <DateTime value={member.confirmedAt} /> : "Pending"}</td>
+                  <td>{member.confirmedAt ? <DateTime value={member.confirmedAt} /> : recruiting ? "Unverified" : "Pending"}</td>
                 </tr>
               ))}
             </tbody>
@@ -230,7 +253,7 @@ export function OrganizerPortal() {
   return (
     <>
       <div className="pilot-toolbar">
-        <Intro title="Your cohorts">Signed in as {organizer.ownerId}.</Intro>
+        <Intro title="Your cohorts">Signed in as {organizer.handle ?? organizer.ownerId}.</Intro>
         <div className="pilot-actions">
           <button className="secondary" onClick={load} disabled={refreshing}>{refreshing ? "Refreshing…" : "Refresh status"}</button>
           <button className="secondary" onClick={signOut} disabled={refreshing}>Sign out</button>
@@ -253,7 +276,7 @@ export function OrganizerPortal() {
           ? <CohortDetails key={selected.id} cohort={selected} />
           : <section aria-labelledby="pilot-new-heading">
               <h2 className="pilot-new-heading" id="pilot-new-heading">New cohort</h2>
-              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} onCreate={onCreate} />
+              <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly} onCreate={onCreate} />
             </section>}
       </div>
     </>

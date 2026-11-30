@@ -97,20 +97,23 @@ function accessExpired(cohort: AccessWindow) {
   return cohort.state === "active" && Boolean(cohort.expiresAt && Date.parse(cohort.expiresAt) <= Date.now());
 }
 
-export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow }) {
+export function CohortStatus({ cohort }: { cohort: SignupWindow & AccessWindow & Pick<Invite, "fundingApproved"> }) {
   const { label, className } = cohort.state === "open" && !canJoin(cohort)
     ? { label: "Signup closed", className: "unknown" }
-    : statusLabels[accessExpired(cohort) ? "ending" : cohort.state];
+    : cohort.fundingApproved === false
+      ? { label: "Recruiting", className: "pending" }
+      : statusLabels[accessExpired(cohort) ? "ending" : cohort.state];
   return <span className={`status ${className ?? "unknown"}`}>{label}</span>;
 }
 
 export function CohortFacts({ cohort }: { cohort: Omit<Invite, "id"> }) {
+  const recruiting = cohort.fundingApproved === false;
   return (
     <dl className="pilot-facts">
-      <div><dt>Model</dt><dd><code>{cohort.model}</code></dd></div>
-      <div><dt>Duration</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
-      <div><dt>Seats</dt><dd>{cohort.confirmedCount} of {cohort.memberCount} confirmed</dd></div>
-      <div><dt>Concurrent requests</dt><dd>{cohort.concurrency}</dd></div>
+      <div><dt>{recruiting ? "Planned model" : "Model"}</dt><dd><code>{cohort.model}</code></dd></div>
+      <div><dt>{recruiting ? "Planned duration" : "Duration"}</dt><dd>{durationLabel(cohort.durationSeconds)}</dd></div>
+      <div><dt>{recruiting ? "Target seats" : "Seats"}</dt><dd>{recruiting ? cohort.memberCount : `${cohort.confirmedCount} of ${cohort.memberCount} confirmed`}</dd></div>
+      <div><dt>{recruiting ? "Planned concurrent requests" : "Concurrent requests"}</dt><dd>{cohort.concurrency}</dd></div>
       {cohort.state === "open" && (
         <div><dt>{canJoin(cohort) ? "Signup closes" : "Signup closed"}</dt><dd><DateTime value={cohort.joinExpiresAt} /></dd></div>
       )}
@@ -160,6 +163,7 @@ function memberLabel(member: Member) {
   if (member.state === "failed") return "This cohort is unavailable";
   if (member.state === "ending") return "This cohort is ending";
   if (member.state === "open" && !canJoin(member)) return "Signups are closed";
+  if (member.fundingApproved === false) return "Interest registered";
   if (member.state === "active" && !member.confirmedAt) return "This cohort is full";
   if (member.state === "active") return "Access is ready";
   if (!member.confirmedAt && member.state !== "open") return "Signups are closed";
@@ -169,6 +173,7 @@ function memberLabel(member: Member) {
 
 function memberDetail(member: Member) {
   if (accessExpired(member) || (member.state === "open" && !canJoin(member))) return null;
+  if (member.fundingApproved === false) return "Your organizer can see your signup. Access depends on funding and available capacity.";
   if (!member.confirmedAt && member.state === "open") return "Open the confirmation link in your email to claim a seat. Pending signups don’t hold a seat.";
   if (member.state === "open") return "Your email is confirmed. The cohort moves forward when all seats are confirmed.";
   if (member.state === "queued" || member.state === "starting") {

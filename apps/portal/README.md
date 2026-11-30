@@ -157,27 +157,28 @@ The member process serves the organizer workspace at `/login` when its
 `TABEHODAI_COHORT_DATABASE_URL` is set. Use the `tabehodai_cohort_web` login for
 that connection. Keep the existing read-only member and operator database
 connections separate. Build the portal from a checkout that also contains
-`control/cohorts/credentials.mjs`.
+`control/cohorts/credentials.mjs`. Apply
+[the cohort schema](../../control/cohorts/install.sql) before serving this
+release. The installer can run again on an existing database.
 
 Set these variables on the member process.
 
 | Setting | Value |
 | --- | --- |
 | `TABEHODAI_COHORT_DATABASE_URL` | Private PostgreSQL connection for the cohort web role |
-| `TABEHODAI_PILOT_ORGANIZERS` | JSON object mapping each organizer ID to the lowercase hex SHA-256 digest of a unique random password |
+| `TABEHODAI_PILOT_ORGANIZERS` | Optional JSON map of configured organizer IDs to the lowercase hex SHA-256 digest of each password |
 | `TABEHODAI_PILOT_SESSION_KEY` | 32 random bytes encoded as 64 lowercase hexadecimal characters |
 | `TABEHODAI_PILOT_CREDENTIAL_KEY` | Separate 32-byte key encoded as lowercase hex that also configures the cohort worker |
 | `TABEHODAI_PORTAL_ORIGIN` | Canonical browser origin over HTTPS. HTTP is supported on loopback for local testing. |
 | `TABEHODAI_PORTAL_LEGACY_ORIGIN` | Optional second exact HTTPS origin, such as `https://pilot.tabehod.ai` for existing links. Set this only alongside the Cloudflare Tunnel and its Caddy allowlist. |
 | `TABEHODAI_API_ORIGIN` | Public OpenAI-compatible API origin. The portal adds `/v1`. |
 
-Use at least 128 bits of randomness for each organizer password. Organizer IDs
-are lowercase ASCII letters, digits, underscores, and hyphens. An ID starts
-with a letter or digit and has at most 64 characters. Give each organizer their
-own ID so they can only view their cohorts. Changing an organizer’s password
-digest ends their existing sessions. Keep the session key stable while
-invitations are open. Changing it invalidates existing organizer sessions and
-signup links.
+Use at least 128 bits of randomness for each password in
+`TABEHODAI_PILOT_ORGANIZERS`. Existing configured IDs can sign in and are
+reserved when users create accounts. Reserve the `acct-` prefix for generated
+account owners. Changing a configured password digest ends the organizer's
+existing sessions. Keep the session key stable while invitations are open.
+Changing it invalidates existing organizer sessions and signup links.
 
 Disable proxy caching for `/login`, `/member`, `/join`, `/confirm`, `/access`,
 `/status/<cohort-id>`, legacy `/pilot` paths, and the two POST paths. Apply rate
@@ -186,9 +187,24 @@ serving the page. Exclude request bodies, cookies, and authorization headers
 from request logs and tracing. Keep the operator console on its private
 listener.
 
-An organizer selects an available model and duration and chooses the number of
-seats. The pilot gives each seat one concurrent request. Arrange funding
-outside the portal before sharing the signup link.
+### Recruit friends
+
+Open `/login` and choose **Create account**. Use a unique organizer ID of
+3–32 lowercase letters, digits, underscores or hyphens, starting with a letter
+or digit. Passwords must be 15–160 characters. Account creation signs you in.
+Use the same ID and password to return to the dashboard. The portal stores a
+salted password verifier and assigns each account a permanent cohort owner ID.
+
+Choose a planned model, duration and seat count, then share the signup link.
+The dashboard shows unverified signup addresses while the group recruits.
+The pilot operator arranges funding separately. Recruitment does not send
+mail or start inference access.
+
+### Run a funded cohort
+
+A configured organizer selects an offered model, duration and seat count.
+The pilot gives each seat one concurrent request. Arrange funding outside
+the portal before sharing the signup link.
 
 Friends enter their email on the signup page, then open the confirmation email
 and select **Confirm email**. Confirmed signups count toward capacity. Members

@@ -1,14 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
+import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
 import type { Cohort, Invite, Member, Offering } from "../../../lib/cohort-pilot";
 import {
-  authenticateOrganizer,
   inviteToken,
   issueMemberSeed,
   markSignup,
   memberSeed,
-  organizerId,
   pilotEnabled,
   pilotOrigin,
   receiptHash,
@@ -20,7 +19,7 @@ import {
 } from "../../../lib/cohort-session";
 import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
 import { matchesPortalOrigin } from "../../../lib/config";
-import { guardPilotIngress } from "../../../lib/pilot-ingress";
+import { guardPilotIngress, withOrganizerAuth } from "../../../lib/pilot-ingress";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
 type PublicRecord<T> = T & Pick<Cohort, "joinedCount">;
@@ -85,15 +84,16 @@ function boundedInteger(value: unknown) {
 }
 
 async function organizerRequest(request: NextRequest, body: Record<string, unknown>) {
-  const owner = organizerId(request);
-  if (!owner) return fail("Sign in to manage your cohorts.", 401);
+  const organizer = await organizerSession(request);
+  if (!organizer) return fail("Sign in to manage your cohorts.", 401);
+  const { ownerId: owner, handle, account: recruitingOnly } = organizer;
 
   if (body.action === "organizer") {
     const [offerings, cohorts] = await Promise.all([
-      cohortQuery<Offering[]>("offerings()"),
+      cohortQuery<Offering[]>(recruitingOnly ? "recruiting_offerings()" : "offerings()"),
       cohortQuery<PrivateCohort[]>("list_cohorts($1::text)", [owner]),
     ]);
-    return reply({ ownerId: owner, offerings, cohorts: cohorts.map(shareLink) });
+    return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink) });
   }
 
   const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency } = body;
@@ -105,7 +105,9 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   }
 
   const created = await cohortQuery<PrivateCohort>(
-    "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
+    recruitingOnly
+      ? "create_recruiting_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)"
+      : "create_cohort($1::text, $2::uuid, $3::text, $4::int, $5::int, $6::int, $7::text)",
     [owner, cohortId, model, durationSeconds, memberCount, concurrency, tokenHash(inviteToken(cohortId))],
   );
   return reply(shareLink(created), 201);
@@ -143,6 +145,25 @@ function dbCode(error: unknown): string {
     : "";
 }
 
+async function organizerAuth(body: Record<string, unknown>) {
+  const registering = body.action === "create-account";
+  if (registering) {
+    const input = newOrganizerInput(body.ownerId, body.password);
+    if (!input) return fail("Check the organizer ID and password requirements.", 400);
+    const organizer = await createOrganizerAccount(input.handle, input.password);
+    if (!organizer) return fail("Choose a different organizer ID.", 409);
+    const response = reply({ signedIn: true }, 201);
+    setOrganizer(response, organizer);
+    return response;
+  }
+
+  const organizer = await signInOrganizer(body.ownerId, body.password);
+  if (!organizer) return fail("The organizer ID or password is incorrect.", 401);
+  const response = reply({ signedIn: true });
+  setOrganizer(response, organizer);
+  return response;
+}
+
 export async function POST(request: NextRequest) {
   if (!pilotEnabled()) return fail("The cohort pilot is unavailable.", 404);
   const rejected = guardPilotIngress(request);
@@ -156,13 +177,9 @@ export async function POST(request: NextRequest) {
     if (!body) return fail("The pilot form could not be read.", 400);
 
     switch (body.action) {
-      case "sign-in": {
-        const owner = authenticateOrganizer(body.ownerId, body.password);
-        if (!owner) return fail("The organizer ID or password is incorrect.", 401);
-        const response = reply({ signedIn: true });
-        setOrganizer(response, owner);
-        return response;
-      }
+      case "create-account":
+      case "sign-in":
+        return await withOrganizerAuth(request, () => organizerAuth(body));
       case "sign-out": {
         const response = reply({ signedIn: false });
         setOrganizer(response, null);
