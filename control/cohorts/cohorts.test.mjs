@@ -165,6 +165,8 @@ test("organizer boundaries, invite expiry and bounded unverified signups", async
 
 test("rolling back to an earlier cohort writer preserves configured pilot funding", async () => {
   await setup();
+  await query("owner", "ALTER TABLE tabehodai_cohort.cohorts ALTER COLUMN funding_approved DROP DEFAULT");
+  await setup();
   // The previous release's create_cohort function omits funding_approved.
   const insert = `INSERT INTO tabehodai_cohort.cohorts
     (id, owner_id, model, duration_seconds, member_count, concurrency, invite_hash, created_at, join_expires_at)
@@ -220,6 +222,11 @@ test("unfunded recruitment records interest without mail or runner capacity", as
   assert.equal(status.confirmedCount, 0);
   assert.deepEqual(new Set(status.members.map(({ email }) => email)), new Set([alpha.email, beta.email]));
   assert.equal(status.state, "open");
+
+  // The previous join function enqueued confirmation for every new friend.
+  await query("owner", `INSERT INTO tabehodai_cohort.jobs (cohort_id, member_id, kind, valid_until)
+    SELECT cohort_id, id, 'confirm', now() + interval '1 hour'
+    FROM tabehodai_cohort.members WHERE cohort_id = '${cohort.id}'`);
   assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
   assert.equal(await take(), null);
   assert.equal(await query(null, "SELECT cohort_id FROM tabehodai_cohort.capacity"), "");
