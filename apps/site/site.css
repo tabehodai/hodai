@@ -30,6 +30,7 @@ body {
 }
 
 .frame {
+    overflow-wrap: anywhere;
     inline-size: min(80rem, calc(100% - clamp(1.5rem, 7vw, 6rem)));
     margin-inline: auto;
 }
