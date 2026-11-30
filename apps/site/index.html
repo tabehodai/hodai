@@ -293,16 +293,16 @@
             <section>
                 <h2>Encrypted per-key cache</h2>
                 <p>
-                    Prefix-cache hashes are salted per tenant, so one member's
-                    cached prompt cannot be hit or timing-probed by another
-                    member's request. Disk-tier KV blobs are encrypted under a
-                    key derived from the member's API key. Revoke the key and
-                    the blobs are unreadable. Pre-load your codebase once and
-                    reuse it across sessions.
+                    Prefix-cache hashes are salted per tenant, so another
+                    friend's request can't hit or timing-probe your cached
+                    prompt. Disk-tier KV blobs are encrypted under a
+                    key derived from your API key. Revoke your API key and the
+                    blobs are unreadable. Pre-load your codebase once and reuse
+                    it across sessions.
                 </p>
                 <p class="note">
-                    This protects friends from each other. Analytics record
-                    counts, token totals, latency, and cache-hit ratio.
+                    Analytics record counts, token totals, latency, and
+                    cache-hit ratio.
                 </p>
             </section>
 
