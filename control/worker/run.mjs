@@ -6,47 +6,54 @@ import { createGateway, createMail, createRunner } from "./adapters.mjs";
 import { createWorkerStore } from "./store.mjs";
 import { createWorker } from "./worker.mjs";
 
-function setting(env, name, valid) {
-  const value = env[name];
-  if (!value || !valid(value)) throw new Error("Invalid or missing worker setting " + name);
-  return value;
+function isSecureOrigin(candidate) {
+  try {
+    const url = new URL(candidate);
+    const local = ["127.0.0.1", "[::1]"].includes(url.hostname);
+    return (url.protocol === "https:" || (local && url.protocol === "http:"))
+      && (candidate === url.origin || candidate === url.origin + "/");
+  } catch {
+    return false;
+  }
 }
 
-function secureOrigin(env, name) {
-  const value = setting(env, name, (candidate) => {
-    try {
-      const url = new URL(candidate);
-      const local = ["127.0.0.1", "[::1]"].includes(url.hostname);
-      return (url.protocol === "https:" || (local && url.protocol === "http:"))
-        && (candidate === url.origin || candidate === url.origin + "/");
-    } catch {
-      return false;
+function loadConfig(env, { checkOnly }) {
+  const errors = [];
+  function setting(name, valid) {
+    const value = env[name];
+    if (!value || !valid(value)) {
+      errors.push("Invalid or missing worker setting " + name);
+      return undefined;
     }
-  });
-  return new URL(value).origin;
-}
+    return value;
+  }
 
-function loadConfig(env = process.env) {
   const any = (value) => Boolean(value.trim());
   const secret = (value) => /^[a-fA-F0-9]{64}$/.test(value);
   const uuid = (value) => /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
-  const settingWithPrefix = (suffix, valid) => setting(env, "TABEHODAI_PILOT_" + suffix, valid);
+  const settingWithPrefix = (suffix, valid) => setting("TABEHODAI_PILOT_" + suffix, valid);
+  const secureOrigin = (name) => setting(name, isSecureOrigin)?.replace(/\/$/, "");
   const integer = (name, min, max) => Number(settingWithPrefix(
     name, (value) => /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max,
   ));
   const amount = (name) => Number(settingWithPrefix(
     name, (value) => /^\d{1,5}(?:\.\d{1,6})?$/.test(value) && Number(value) > 0,
   ));
-  const wrappingKey = settingWithPrefix("CREDENTIAL_KEY", secret).toLowerCase();
-  const linkSecret = settingWithPrefix("LINK_SECRET", secret).toLowerCase();
-  if (wrappingKey === linkSecret) throw new Error("Worker link and credential keys must differ");
+  const wrappingKey = settingWithPrefix("CREDENTIAL_KEY", secret)?.toLowerCase();
+  const linkSecret = settingWithPrefix("LINK_SECRET", secret)?.toLowerCase();
+  if (wrappingKey && wrappingKey === linkSecret) errors.push("Worker link and credential keys must differ");
 
   const username = env.TABEHODAI_PILOT_SMTP_USERNAME || undefined;
   const password = env.TABEHODAI_PILOT_SMTP_PASSWORD || undefined;
-  if (Boolean(username) !== Boolean(password)) throw new Error("Incomplete worker SMTP credentials");
+  if (Boolean(username) !== Boolean(password)) errors.push("Incomplete worker SMTP credentials");
 
-  return {
-    databaseUrl: setting(env, "TABEHODAI_COHORT_WORKER_DATABASE_URL", any),
+  const launch = env.TABEHODAI_PILOT_ALLOW_LAUNCH;
+  if (checkOnly && !["yes", "no"].includes(launch)) {
+    errors.push("Set TABEHODAI_PILOT_ALLOW_LAUNCH to yes or no");
+  }
+
+  const config = {
+    databaseUrl: setting("TABEHODAI_COHORT_WORKER_DATABASE_URL", any),
     wrappingKey,
     worker: {
       workerId: env.TABEHODAI_PILOT_WORKER_ID
@@ -54,17 +61,17 @@ function loadConfig(env = process.env) {
         : `pilot:${hostname().replace(/[^A-Za-z0-9.-]/g, "-").slice(0, 60)}:${process.pid}`,
       owner: settingWithPrefix("OWNER", (value) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value)),
       allowanceId: settingWithPrefix("ALLOWANCE_ID", uuid),
-      allowLaunch: env.TABEHODAI_PILOT_ALLOW_LAUNCH === "yes",
+      allowLaunch: launch === "yes",
       readinessTimeoutSeconds: integer("READINESS_TIMEOUT_SECONDS", 15, 21_600),
       teardownGraceSeconds: integer("TEARDOWN_GRACE_SECONDS", 1, 3_600),
       maximumHourlyUsd: amount("MAXIMUM_HOURLY_USD"),
       maximumTotalUsd: amount("MAXIMUM_TOTAL_USD"),
-      portalOrigin: secureOrigin(env, "TABEHODAI_PORTAL_ORIGIN"),
+      portalOrigin: secureOrigin("TABEHODAI_PORTAL_ORIGIN"),
       linkSecret,
     },
     runner: { gpuRun: env.TABEHODAI_PILOT_GPU_RUN || "gpu-run" },
     gateway: {
-      apiOrigin: secureOrigin(env, "TABEHODAI_API_ORIGIN"),
+      apiOrigin: secureOrigin("TABEHODAI_API_ORIGIN"),
       keyCli: env.TABEHODAI_PILOT_GATEWAY_KEY || "inference-gateway-key",
       keyDirectory: join(homedir(), ".config/inference-gateway/cohort-keys"),
     },
@@ -77,10 +84,20 @@ function loadConfig(env = process.env) {
       password,
     },
   };
+  return { config, errors };
 }
 
-async function main(once) {
-  const config = loadConfig();
+function reportConfigCheck(config, errors) {
+  if (errors.length) {
+    for (const error of errors) console.error(error);
+    return 1;
+  }
+  const launch = config.worker.allowLaunch ? "enabled" : "disabled";
+  console.log(`Pilot worker configuration valid (launch ${launch})`);
+  return 0;
+}
+
+async function main(config, once) {
   const require = createRequire(new URL("../../apps/portal/package.json", import.meta.url));
   const { Pool } = require("pg");
   const { sealCredential } = await import("../cohorts/credentials.mjs");
@@ -122,19 +139,23 @@ async function main(once) {
 }
 
 const options = process.argv.slice(2);
-if (options.length > 1 || (options.length === 1 && options[0] !== "--once")) {
-  console.error("Usage: node control/worker/run.mjs [--once]");
+if (options.length > 1 || (options.length === 1 && !["--once", "--check-config"].includes(options[0]))) {
+  console.error("Usage: node control/worker/run.mjs [--once | --check-config]");
   process.exitCode = 2;
 } else {
   try {
-    process.exitCode = await main(options.length === 1);
-  } catch (error) {
-    const message = typeof error.message === "string" && (
-      error.message.startsWith("Invalid or missing worker setting ")
-      || error.message === "Worker link and credential keys must differ"
-      || error.message === "Incomplete worker SMTP credentials"
-    ) ? error.message : "Pilot worker startup failed";
-    console.error(message);
+    const checkOnly = options[0] === "--check-config";
+    const { config, errors } = loadConfig(process.env, { checkOnly });
+    if (checkOnly) {
+      process.exitCode = reportConfigCheck(config, errors);
+    } else if (errors.length) {
+      console.error(errors[0]);
+      process.exitCode = 1;
+    } else {
+      process.exitCode = await main(config, options[0] === "--once");
+    }
+  } catch {
+    console.error("Pilot worker startup failed");
     process.exitCode = 1;
   }
 }
