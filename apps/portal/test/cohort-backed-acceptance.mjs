@@ -104,12 +104,13 @@ test("verified sponsored tier friend redeems real gateway key and can lose acces
     assert.deepEqual(identity, { owner, requestId, allowanceId });
     return { state: "ready", model: MODEL, podId, expiresAt, rateUsdHourly: 1, maxMembers: 1 };
   } };
-  const worker = createWorker({ runner, gateway, store: createWorkerStore(pool),
+  const workerOptions = { runner, gateway, store: createWorkerStore(pool),
     sealCredential: (fields) => sealCredential(credentialKey, fields),
     mail: createMail({ host: smtp.host, port: smtp.port, tlsMode: "implicit", from: "pilot@example.test" }),
     config: { workerId: "backed-fixture", allowLaunch: false, allowAuthoredService: true, owner, allowanceId,
       maximumHourlyUsd: 1, teardownGraceSeconds: 60, portalOrigin: portal.origin, linkSecret: secret() },
-  });
+  };
+  const worker = createWorker(workerOptions);
   async function value(query, args) {
     return (await admin.query(query, args)).rows[0].result;
   }
@@ -163,7 +164,8 @@ test("verified sponsored tier friend redeems real gateway key and can lose acces
   assert.equal(completion.status, 200);
   assert.equal((await completion.json()).choices[0].message.content, "OK");
   assert.equal(await value("SELECT tabehodai_cohort.revoke_commitment_service($1, $2) AS result", [owner, requestId]), true);
-  assert.deepEqual(await worker.runOnce(), { kind: "teardown", outcome: "closed" });
+  const pausedWorker = createWorker({ ...workerOptions, config: { ...workerOptions.config, allowAuthoredService: false } });
+  assert.deepEqual(await pausedWorker.runOnce(), { kind: "teardown", outcome: "closed" });
   assert.equal((await proxy.api("/v1/models", key)).status, 401);
   assert.equal(await worker.runOnce(), null);
   assert.deepEqual(calls, [ { owner, requestId, allowanceId }, { owner, requestId, allowanceId } ]);

@@ -5,9 +5,16 @@ export function createWorkerStore(pool) {
   }
 
   return {
-    claimJob: (workerId, seconds, includeAuthored) => includeAuthored
-      ? call("SELECT tabehodai_cohort.claim_job($1, $2, true) AS result", workerId, seconds)
-      : call("SELECT tabehodai_cohort.claim_job($1, $2) AS result", workerId, seconds),
+    async claimJob(workerId, seconds, includeAuthored) {
+      try {
+        return await call("SELECT tabehodai_cohort.claim_job($1, $2, $3::boolean) AS result",
+          workerId, seconds, includeAuthored === true);
+      } catch (error) {
+        // An older schema supports only funded pilot work.
+        if (includeAuthored === true || error?.code !== "42883" || error.internalQuery) throw error;
+        return call("SELECT tabehodai_cohort.claim_job($1, $2) AS result", workerId, seconds);
+      }
+    },
     renewLease: (id, token, seconds) => call(
       "SELECT tabehodai_cohort.renew_lease($1, $2, $3) AS result", id, token, seconds,
     ),

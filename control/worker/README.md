@@ -44,7 +44,7 @@ allowance, the gateway, and SMTP delivery require separate verification.
 | `TABEHODAI_PILOT_OWNER` | Trusted organizer slug for this operator allowance |
 | `TABEHODAI_PILOT_ALLOWANCE_ID` | UUID of the operator's one-use runner allowance |
 | `TABEHODAI_PILOT_ALLOW_LAUNCH` | Set to `yes` to allow new rental requests. Confirmation, reconciliation, delivery and cleanup continue when launch is disabled. |
-| `TABEHODAI_PILOT_ALLOW_AUTHORED_SERVICE` | Set to `yes` to process sponsored authored-tier jobs. Defaults to disabled. Requires the matching protected runner publisher and tier key helper. |
+| `TABEHODAI_PILOT_ALLOW_AUTHORED_SERVICE` | Set to `yes` for sponsored authored-tier confirmation, activation and delivery. Starts disabled. Revocation and cleanup continue even when disabled. Requires the matching protected runner publisher and tier key helper. |
 | `TABEHODAI_PILOT_MAXIMUM_HOURLY_USD` | Maximum allowance hourly rate in USD |
 | `TABEHODAI_PILOT_MAXIMUM_TOTAL_USD` | Maximum allowance total charge estimate in USD |
 | `TABEHODAI_PILOT_READINESS_TIMEOUT_SECONDS` | Time allowed from submission to verified readiness, 15–21600 seconds |

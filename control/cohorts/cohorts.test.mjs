@@ -444,10 +444,12 @@ test("sponsored authored tiers require consent and exact funding, lease and capa
   assert.equal(await approve({ ...approval, enrollments: [...approval.enrollments, { memberId: randomUUID(), tierId: 1 }] }), false);
   assert.equal(await approve({ ...approval, capacity: { ...approval.capacity, maxConcurrentRequests: 3 } }), false);
   assert.equal(await approve({ ...approval, requestId: randomUUID() }), false);
+  assert.equal(await approve({ ...approval, expiresAt: approval.expiresAt.slice(0, -1) }), false);
   assert.equal(await approve(approval), true);
   assert.equal(await approve(approval), true);
   assert.equal(await approve({ ...approval, podId: "gpu-cohort-swift-another" }), false);
   assert.equal(await take(), null);
+  assert.equal(await worker("claim_job", "authored-worker", 60, "false"), null);
   const activation = await worker("claim_job", "authored-worker", 60, "true");
   const memberId = confirmation.members[0].id;
   assert.equal(activation.kind, "activate");
@@ -476,7 +478,7 @@ test("sponsored authored tiers require consent and exact funding, lease and capa
   assert.equal(await rpc("owner", "revoke_commitment_service", owner, id), true);
   assert.equal(await rpc("owner", "revoke_commitment_service", owner, id), true);
   assert.equal(await take(), null);
-  const cleanup = await worker("claim_job", "authored-worker", 60, "true");
+  const cleanup = await worker("claim_job", "authored-worker", 60, "false");
   assert.equal(cleanup.kind, "teardown");
   assert.deepEqual(cleanup.commitment.approval, approval);
   assert.equal(await worker("complete_job", cleanup.id, cleanup.leaseToken), true);

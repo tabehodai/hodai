@@ -95,8 +95,9 @@ sponsor_reference)` records operator-confirmed sponsorship for an already ready
 lease and queues key issuance. The operator supplies the exact approval already
 published by the protected runner authority, including the verified cohort plan
 and roster, lease identity and expiry, and measured manifest and evidence
-digests. The fixed member deadline must fit within the cohort duration and the
-lease margin. The measured concurrency must cover every published spot at its
+digests. The issuer compares the full approval and fixed member deadline to
+its own protected record. The deadline must fit within the cohort duration and
+leave the lease margin. The measured concurrency must cover every published spot at its
 higher cap so requests still in flight at a window boundary can finish. The
 sponsor reference is a nonsecret operator record identifier. Stripe sandbox
 payments are ineligible.
@@ -105,8 +106,8 @@ payments are ineligible.
 and schedules revocation of the approved roster's keys. The worker also revokes
 keys at expiry. Repeating these operator calls preserves the original approval,
 deadline and identities. Access links remain single-use. These operator functions
-are available only to the database owner. The worker processes authored service
-jobs only when its authored-service setting is explicitly enabled.
+are available only to the database owner. The worker requires the authored-service
+setting for confirmation, activation and delivery. Cleanup continues when the setting is disabled.
 
 ## Stripe test seats
 
@@ -138,8 +139,8 @@ Use the job ID as the durable identity and supply the current lease token with e
 
 | Function in `tabehodai_cohort` | Purpose |
 | --- | --- |
-| `claim_job(text, integer)` | Takes worker ID and lease seconds. Returns a job or null. |
-| `claim_job(text, integer, boolean)` | Same claim with explicit opt-in to sponsored authored-tier jobs. A backed job carries `commitment.approval`, `commitment.accessUntil`, and member `tierId` values. |
+| `claim_job(text, integer)` | Legacy worker entry point. Takes worker ID and lease seconds. Returns a funded pilot job or null. |
+| `claim_job(text, integer, boolean)` | Current workers pass `true` for authored confirmation, activation and delivery or `false` to pause them. Either value allows authored cleanup. A backed job carries `commitment.approval`, `commitment.accessUntil` and member `tierId` values. |
 | `renew_lease(uuid, uuid, integer)` | Extends a live lease. |
 | `record_verification_hash(uuid, uuid, text)` | Records a stable token hash before sending contact verification. |
 | `record_activation_submission(uuid, uuid, uuid)` | Records submission intent once, along with the runner allowance ID. After this commits, recover the same provider request on retry. |

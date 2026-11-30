@@ -736,7 +736,7 @@ BEGIN
      OR $3->'schemaVersion' IS DISTINCT FROM '1'::jsonb OR $3->'owner' IS DISTINCT FROM to_jsonb($1)
      OR $3->'requestId' IS DISTINCT FROM to_jsonb($2)
      OR coalesce($3->>'podId', '') !~ '^gpu-cohort-swift-[a-z0-9-]{1,64}$'
-     OR coalesce($3->>'expiresAt', '') !~ '^[0-9TZ:.-]+([+]00:00)?$'
+     OR coalesce($3->>'expiresAt', '') COLLATE "C" !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?(Z|[+]00:00)$'
      OR NOT valid_hash($3->'capacity'->>'manifestSha256') OR NOT valid_hash($3->'capacity'->>'evidenceSha256')
      OR (($3->'capacity') - ARRAY['maxConcurrentRequests','manifestSha256','evidenceSha256']) <> '{}'::jsonb
      OR jsonb_typeof($3->'capacity'->'maxConcurrentRequests') IS DISTINCT FROM 'number'
@@ -1517,6 +1517,9 @@ DECLARE
   member uuid;
 BEGIN
   IF NOT valid_hash($2) THEN RETURN false; END IF;
+  IF NOT EXISTS (SELECT FROM cohort_commitment_requests AS r JOIN cohort_commitment_service AS s USING (cohort_id)
+    WHERE r.cohort_id = $1 AND r.receipt_hash = $2 AND s.verification_until > clock_timestamp()
+  ) THEN RETURN false; END IF;
   PERFORM FROM cohorts WHERE id = $1 FOR UPDATE;
   SELECT verification_until INTO deadline FROM cohort_commitment_service WHERE cohort_id = $1;
   IF deadline IS NULL OR deadline <= clock_timestamp() OR NOT EXISTS (
@@ -1654,7 +1657,7 @@ BEGIN
         AND cohort.state IN ('queued', 'starting')) OR ($3 IS TRUE AND authored.state IN ('queued', 'starting'))
       WHEN 'notify' THEN cohort.state = 'active' OR ($3 IS TRUE AND authored.state = 'active')
       WHEN 'teardown' THEN (holder = cohort.id AND cohort.state IN ('active', 'ending'))
-        OR ($3 IS TRUE AND authored.state IN ('queued', 'starting', 'active', 'ending')
+        OR ($3 IS NOT NULL AND authored.state IN ('queued', 'starting', 'active', 'ending')
           AND (authored.state = 'ending' OR authored.access_until <= claimed))
     END
   ORDER BY CASE q.kind WHEN 'teardown' THEN 0 WHEN 'activate' THEN 1 ELSE 2 END, q.available_at, q.id
@@ -1720,7 +1723,7 @@ $body$;
 CREATE OR REPLACE FUNCTION claim_job(text, integer)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
-AS $body$ SELECT claim_job($1, $2, false) $body$;
+AS $body$ SELECT claim_job($1, $2, NULL::boolean) $body$;
 
 CREATE OR REPLACE FUNCTION locked_job(uuid, uuid)
 RETURNS jobs LANGUAGE sql
