@@ -68,6 +68,19 @@
 		import pilot_web
 	}
 
+	@stripe_webhook {
+		method POST
+		header X-Forwarded-Proto https
+		path /api/stripe/webhook
+	}
+	handle @stripe_webhook {
+		request_body {
+			max_size 65536
+		}
+		header >Cache-Control "private, no-store"
+		import pilot_web
+	}
+
 	handle {
 		header Cache-Control "private, no-store"
 		respond 404
@@ -91,19 +104,6 @@ http://{$TABEHODAI_PUBLIC_HOST:tabehod.ai}:18308 {
 	}
 	handle @pages {
 		import https_pages {$TABEHODAI_PUBLIC_HOST:tabehod.ai} app_pages
-	}
-
-	@stripe_webhook {
-		method POST
-		header X-Forwarded-Proto https
-		path /api/stripe/webhook
-	}
-	handle @stripe_webhook {
-		request_body {
-			max_size 65536
-		}
-		header >Cache-Control "private, no-store"
-		import pilot_web
 	}
 
 	import app_assets_and_actions

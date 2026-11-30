@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -44,7 +45,8 @@ async function rejects(queryPromise, code) {
 }
 
 function setup() {
-  execFileSync("psql", [...args, "-f", install], { stdio: "pipe" });
+  // The deployment installer streams this file into PostgreSQL's container.
+  execFileSync("psql", args, { cwd: "/", input: readFileSync(install), stdio: "pipe" });
   return query(null, `
     TRUNCATE tabehodai_cohort.stripe_test_checkouts, tabehodai_cohort.stripe_test_cohorts,
              tabehodai_cohort.stripe_test_prices,

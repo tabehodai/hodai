@@ -254,8 +254,8 @@ process and tracks up to 4,096 IPs per window. Excess requests get 429 and a
 bodies, sets `no-store` on HTML and action responses, and serves only the
 public paths. It keeps access logs and HTTP request error logs disabled.
 
-The canonical hostname also accepts `POST /api/stripe/webhook` over HTTPS.
-Caddy caps the webhook body at 64 KiB. The portal verifies Stripe's signature
+Caddy accepts `POST /api/stripe/webhook` over HTTPS on both portal hostnames
+and caps the webhook body at 64 KiB. The portal verifies Stripe's signature
 before processing any configured sandbox events.
 [Stripe sandbox setup](../../docs/runbooks/friend-pilot.md#try-stripe-checkout-in-a-sandbox)
 

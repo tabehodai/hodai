@@ -24,12 +24,14 @@ price that was offered when it was created.
 
 In a Stripe sandbox, set a test API key with Checkout Session write access as
 `TABEHODAI_STRIPE_TEST_SECRET_KEY` in the portal's secret configuration. Add a
-webhook endpoint for `POST /api/stripe/webhook` on the public portal hostname.
+webhook endpoint for `POST /api/stripe/webhook` on the reachable HTTPS portal
+origin configured in `TABEHODAI_PORTAL_ORIGIN`.
 Subscribe to the Checkout Session snapshot events
 `checkout.session.completed` and `checkout.session.expired` with API version
 `2026-11-18.endive`. Store its signing secret in
-`TABEHODAI_STRIPE_TEST_WEBHOOK_SECRET`. Both settings default to unset. Use
-Stripe's default hosted Checkout domain and enable cards in the sandbox.
+`TABEHODAI_STRIPE_TEST_WEBHOOK_SECRET`. Managed releases keep checkout disabled
+until the deployment supplies both sandbox secrets. Use Stripe's default
+hosted Checkout domain and enable cards in the sandbox.
 [Stripe webhook setup](https://docs.stripe.com/events/set-up-events)
 
 1. Create a cohort and select **Stripe test checkout** under **Seat payment**.
