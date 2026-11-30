@@ -53,7 +53,7 @@
 
             <div class="motivation">
                 <p>
-                    Target members (me and my friends) have several $200/month
+                    My friends and I have several $200/month
                     subscriptions and have to juggle them between 5h and 7d
                     limits. Ain't nobody got time for that.
                 </p>
@@ -70,7 +70,7 @@
                 </summary>
                 <p>These notes record the early design, estimates, and open questions.</p>
                 <p>
-                    Each member gets an API key with a minimum guaranteed number
+                    Each friend gets an API key with a minimum guaranteed number
                     of concurrent sessions and an encrypted prefix cache.
                 </p>
             <section>
@@ -221,13 +221,13 @@
                     class="math"
                 ><b>knee</b>        aggregate stops scaling at          ~ 200-300 active streams (guess)
 <b>slots</b>       300 streams / 30% duty              ~ 900 open sessions
-<b>per member</b>  900 / 50, with headroom             = 5 published, queue behind
+<b>per friend</b>  900 / 50, with headroom             = 5 published, queue behind
 <b>agents</b>      5 slots / 30% duty                  ~ 8-10 agents kept busy</pre>
                 <p>
                     Felt latency is time-to-first-token after each tool result,
                     so the prefix-cache hit rate is the user experience. Rate
                     limits are per key: a slot semaphore plus a prompt-token
-                    rate, so one member's burst does not evict everyone else's
+                    rate, so one friend's burst does not evict everyone else's
                     cache.
                 </p>
             </section>
@@ -258,7 +258,7 @@
                     expert parallelism. Tensor-parallel attention replicates MLA
                     KV across 8 ranks and divides the pool by 8. Three known
                     inconsistencies remain in the v1 model: 5 slots x 128k
-                    exceeds a 380k per-member budget; a 500 x 48k sweep needs
+                    exceeds a 380k per-friend budget; a 500 x 48k sweep needs
                     24M tokens against the 19M pool; the KV size was derived
                     from BF16 and serving is FP8.
                 </p>
@@ -293,16 +293,16 @@
             <section>
                 <h2>Encrypted per-key cache</h2>
                 <p>
-                    Prefix-cache hashes are salted per tenant, so one member's
-                    cached prompt cannot be hit or timing-probed by another
-                    member's request. Disk-tier KV blobs are encrypted under a
-                    key derived from the member's API key. Revoke the key and
-                    the blobs are unreadable. Pre-load your codebase once and
-                    reuse it across sessions.
+                    Prefix-cache hashes are salted per tenant, so another
+                    friend's request can't hit or timing-probe your cached
+                    prompt. Disk-tier KV blobs are encrypted under a
+                    key derived from your API key. Revoke your API key and the
+                    blobs are unreadable. Pre-load your codebase once and reuse
+                    it across sessions.
                 </p>
                 <p class="note">
-                    This protects members from each other. Analytics record
-                    counts, token totals, latency, and cache-hit ratio.
+                    Analytics record counts, token totals, latency, and
+                    cache-hit ratio.
                 </p>
             </section>
 
