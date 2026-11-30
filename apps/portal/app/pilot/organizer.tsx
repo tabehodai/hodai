@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import type { Cohort, Offering, Organizer, TestCheckoutQuote, TestCheckoutQuotes } from "../../lib/cohort-pilot";
+import { OrganizerPeakHours } from "./peak-hours";
 import { CohortFacts, CohortStatus, CopyValue, DateTime, Intro, PilotError, canJoin, durationLabel, pilotAction, problem, testPriceLabel } from "./pilot-client";
 
 function OrganizerLogin({ onSignIn }: { onSignIn: () => Promise<void> }) {
@@ -201,7 +202,7 @@ function CohortForm({ ownerId, offerings, recruitingOnly, testCheckoutQuotes, on
   );
 }
 
-function CohortDetails({ cohort }: { cohort: Cohort }) {
+function CohortDetails({ cohort, onUpdate }: { cohort: Cohort; onUpdate: (cohort: Cohort) => void }) {
   const testCheckout = cohort.testCheckout;
   const recruiting = cohort.fundingApproved === false && !testCheckout;
   return (
@@ -220,6 +221,9 @@ function CohortDetails({ cohort }: { cohort: Cohort }) {
         <section className="panel" aria-label="Share this cohort">
           <CopyValue label="Signup link" value={cohort.inviteUrl} />
         </section>
+      )}
+      {recruiting && cohort.interestLimit && (
+        <OrganizerPeakHours cohort={cohort} canPublish={canJoin(cohort)} onUpdate={onUpdate} />
       )}
       {cohort.members.length > 0 && (
         <section className="panel" aria-labelledby="pilot-members-heading">
@@ -309,6 +313,13 @@ export function OrganizerPortal() {
     setActive(cohort.id);
   }
 
+  function onUpdate(cohort: Cohort) {
+    setOrganizer((old) => old && ({
+      ...old,
+      cohorts: old.cohorts.map((previous) => previous.id === cohort.id ? cohort : previous),
+    }));
+  }
+
   return (
     <>
       <div className="pilot-toolbar">
@@ -332,7 +343,7 @@ export function OrganizerPortal() {
           ))}
         </aside>
         {selected
-          ? <CohortDetails key={selected.id} cohort={selected} />
+          ? <CohortDetails key={selected.id} cohort={selected} onUpdate={onUpdate} />
           : <section aria-labelledby="pilot-new-heading">
               <h2 className="pilot-new-heading" id="pilot-new-heading">New cohort</h2>
               <CohortForm key={organizer.ownerId} ownerId={organizer.ownerId} offerings={organizer.offerings} recruitingOnly={organizer.recruitingOnly}

@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { cohortLinkPrefix } from "../../../../../control/cohorts/link-paths.mjs";
 import { createOrganizerAccount, newOrganizerInput, organizerSession, signInOrganizer } from "../../../lib/cohort-accounts";
+import { peakWindowDraft, peakWindowIds } from "../../../lib/cohort-peak";
 import type { Cohort, FriendSignupStatus, Invite, Member, Offering, TestCheckoutQuotes } from "../../../lib/cohort-pilot";
 import {
   inviteToken,
@@ -12,6 +13,8 @@ import {
   pilotOrigin,
   receiptHash,
   setOrganizer,
+  setSignupPreferences,
+  signupPreferences,
   submittedSignup,
   TOKEN,
   tokenHash,
@@ -103,6 +106,10 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
     return reply({ ownerId: owner, handle, recruitingOnly, offerings, cohorts: cohorts.map(shareLink), testCheckoutQuotes });
   }
 
+  if (body.action === "publish-peak-windows" || body.action === "choose-peak-windows") {
+    return await organizerPeakRequest(owner, body);
+  }
+
   const { ownerId, cohortId, model, durationSeconds, memberCount, concurrency, checkoutMode, testQuoteId } = body;
   if (ownerId !== owner) return fail("The signed-in organizer changed. Refresh status before creating a cohort.", 409);
   if (typeof cohortId !== "string" || !UUID.test(cohortId) ||
@@ -129,6 +136,27 @@ async function organizerRequest(request: NextRequest, body: Record<string, unkno
   return reply(shareLink(created), 201);
 }
 
+async function organizerPeakRequest(owner: string, body: Record<string, unknown>) {
+  const { cohortId, timeZone, windows, windowIds } = body;
+  if (typeof cohortId !== "string" || !UUID.test(cohortId)) return fail("Choose a cohort.", 400);
+
+  let updated: PrivateCohort;
+  if (body.action === "publish-peak-windows") {
+    if (typeof timeZone !== "string" || timeZone.length > 64) return fail("Enter a time zone such as America/New_York.", 400);
+    if (!Array.isArray(windows) || windows.length < 2 || windows.length > 4 || !windows.every(peakWindowDraft)) {
+      return fail("Enter two to four weekly windows.", 400);
+    }
+    updated = await cohortQuery<PrivateCohort>(
+      "publish_peak_windows($1::text, $2::uuid, $3::text, $4::int[], $5::int[], $6::int[])",
+      [owner, cohortId, timeZone, windows.map((w) => w.weekday), windows.map((w) => w.startMinute), windows.map((w) => w.endMinute)],
+    );
+  } else {
+    if (!peakWindowIds(windowIds, 2) || !windowIds.length) return fail("Choose one or two proposed times.", 400);
+    updated = await cohortQuery<PrivateCohort>("choose_peak_windows($1::text, $2::uuid, $3::int[])", [owner, cohortId, windowIds]);
+  }
+  return reply(shareLink(updated));
+}
+
 async function inviteRequest(request: NextRequest, body: Record<string, unknown>) {
   const { token, email } = body;
   if (typeof token !== "string" || !TOKEN.test(token)) return fail("This signup link is unavailable.", 404);
@@ -152,6 +180,46 @@ async function inviteRequest(request: NextRequest, body: Record<string, unknown>
   ]);
   const response = reply(publicRecord(member));
   markSignup(response, invite.id, seed);
+  return response;
+}
+
+async function pendingMember(request: NextRequest, seed: string, cohortId: string): Promise<Member | null> {
+  if (!submittedSignup(request, cohortId, seed)) return null;
+  const invite = await findInvite(inviteToken(cohortId));
+  if (!invite) return null;
+
+  const { id, peakPlan, ...facts } = invite;
+  return {
+    ...facts, cohortId: id, confirmedAt: null, claimedAt: null, deliveryState: null,
+    ...(peakPlan && { peakPlan: { ...peakPlan, preferredWindowIds: signupPreferences(request, cohortId, seed) } }),
+  };
+}
+
+async function peakPreferenceRequest(request: NextRequest, body: Record<string, unknown>) {
+  const { cohortId, windowIds } = body;
+  const seed = memberSeed(request);
+  if (!seed || typeof cohortId !== "string" || !UUID.test(cohortId)) return fail("Open your signup status to continue.", 404);
+  if (!peakWindowIds(windowIds, 4)) return fail("Choose from the proposed times.", 400);
+
+  let result: Member;
+  try {
+    result = publicRecord(await cohortQuery<PublicRecord<Member>>("save_peak_preferences($1::text, $2::int[])", [
+      receiptHash(seed, cohortId), windowIds,
+    ]));
+  } catch (error) {
+    if (dbCode(error) !== "TH404") throw error;
+    // Duplicate-address submissions see the same receipt UI without changing the actual signup.
+    const pending = await pendingMember(request, seed, cohortId);
+    const peakPlan = pending?.peakPlan;
+    if (!peakPlan) return fail("This pilot link is unavailable.", 404);
+    if (!peakPlan.acceptingVotes) return fail("This pilot link has expired or the cohort is closed.", 410);
+    if (!windowIds.every((id) => peakPlan.windows.some((window) => window.id === id))) {
+      return fail("Check the form fields and try again.", 400);
+    }
+    result = { ...pending, peakPlan: { ...peakPlan, preferredWindowIds: [...windowIds].sort() } };
+  }
+  const response = reply(result);
+  setSignupPreferences(response, cohortId, seed, result.peakPlan?.preferredWindowIds ?? []);
   return response;
 }
 
@@ -232,6 +300,8 @@ export async function POST(request: NextRequest) {
       }
       case "organizer":
       case "create":
+      case "publish-peak-windows":
+      case "choose-peak-windows":
         return await organizerRequest(request, body);
       case "invite":
       case "join":
@@ -239,6 +309,8 @@ export async function POST(request: NextRequest) {
       case "checkout":
       case "cancel-checkout":
         return await checkoutRequest(request, body);
+      case "save-peak-preferences":
+        return await peakPreferenceRequest(request, body);
       case "member": {
         const seed = memberSeed(request);
         const { cohortId } = body;
@@ -248,13 +320,8 @@ export async function POST(request: NextRequest) {
 
           // A duplicate-address signup still gets a pending view. It never sees
           // the other receipt's confirmation, delivery, or claim state.
-          if (submittedSignup(request, cohortId, seed)) {
-            const invite = await findInvite(inviteToken(cohortId));
-            if (invite) {
-              const { id, ...facts } = invite;
-              return reply({ ...facts, cohortId: id, confirmedAt: null, claimedAt: null, deliveryState: null } satisfies Member);
-            }
-          }
+          const pending = await pendingMember(request, seed, cohortId);
+          if (pending) return reply(pending);
         }
         return fail("Open the signup status in the browser where you first joined.", 404);
       }
@@ -277,6 +344,7 @@ export async function POST(request: NextRequest) {
     switch (dbCode(error)) {
       case "TH400": return fail("Check the form fields and try again.", 400);
       case "TH404": return fail("This pilot link is unavailable.", 404);
+      case "TH406": return fail("Enter a supported time zone such as America/New_York.", 400);
       case "TH409": return fail("This cohort cannot accept that request. Refresh the status and try again.", 409);
       case "TH410": return fail("This pilot link has expired or the cohort is closed.", 410);
       case "TH412": return fail("The test price changed or expired. Refresh status to review the current price.", 412);

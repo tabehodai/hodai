@@ -89,6 +89,32 @@ CREATE TABLE IF NOT EXISTS members (
   UNIQUE (cohort_id, id)
 );
 
+CREATE TABLE IF NOT EXISTS cohort_peak_plans (
+  cohort_id uuid PRIMARY KEY REFERENCES cohorts ON DELETE CASCADE,
+  time_zone text NOT NULL,
+  chosen_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS cohort_peak_windows (
+  cohort_id uuid NOT NULL REFERENCES cohort_peak_plans ON DELETE CASCADE,
+  window_id integer NOT NULL CHECK (window_id BETWEEN 1 AND 4),
+  weekday integer NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+  start_minute integer NOT NULL CHECK (start_minute BETWEEN 0 AND 1439),
+  end_minute integer NOT NULL CHECK (end_minute BETWEEN 0 AND 1439 AND end_minute <> start_minute),
+  chosen boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (cohort_id, window_id),
+  UNIQUE (cohort_id, weekday, start_minute, end_minute)
+);
+
+CREATE TABLE IF NOT EXISTS cohort_peak_votes (
+  cohort_id uuid NOT NULL,
+  member_id uuid NOT NULL,
+  window_id integer NOT NULL,
+  PRIMARY KEY (cohort_id, member_id, window_id),
+  FOREIGN KEY (cohort_id, member_id) REFERENCES members (cohort_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (cohort_id, window_id) REFERENCES cohort_peak_windows ON DELETE CASCADE
+);
+
 -- Retain the former input table for existing installations and release rollback.
 CREATE TABLE IF NOT EXISTS stripe_test_prices (
   duration_seconds integer PRIMARY KEY CHECK (duration_seconds BETWEEN 1 AND 2592000),
@@ -395,6 +421,64 @@ AS $body$
   )
 $body$;
 
+CREATE OR REPLACE FUNCTION recruiting_interest_limit(c cohorts)
+RETURNS integer LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT 50 WHERE NOT c.funding_approved
+    AND NOT EXISTS (SELECT FROM stripe_test_cohorts WHERE cohort_id = c.id)
+$body$;
+
+CREATE OR REPLACE FUNCTION next_peak_window(text, integer, integer, integer, timestamptz)
+RETURNS TABLE(starts_at timestamptz, ends_at timestamptz) LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  WITH today AS (
+    SELECT ($5 AT TIME ZONE $1)::date AS local_date
+  ), matching_days AS (
+    SELECT local_date + (($2 - extract(isodow FROM local_date)::integer + 7) % 7) + 7 * week AS window_date
+    FROM today CROSS JOIN generate_series(0, 2) AS weeks(week)
+  ), civil_times AS (
+    SELECT window_date + make_interval(mins => $3) AS local_start,
+           window_date + make_interval(mins => $4 + CASE WHEN $4 < $3 THEN 1440 ELSE 0 END) AS local_end
+    FROM matching_days
+  ), instants AS (
+    SELECT local_start, local_end, local_start AT TIME ZONE $1 AS start_at, local_end AT TIME ZONE $1 AS end_at
+    FROM civil_times
+  )
+  SELECT start_at, end_at FROM instants
+  -- A nonexistent endpoint skips that week. PostgreSQL chooses the later
+  -- instant for a repeated endpoint during the fall transition.
+  WHERE start_at >= $5 AND end_at > start_at
+    AND start_at AT TIME ZONE $1 = local_start AND end_at AT TIME ZONE $1 = local_end
+  ORDER BY start_at LIMIT 1
+$body$;
+
+CREATE OR REPLACE FUNCTION peak_status(c cohorts, receipt_member uuid, include_totals boolean)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT jsonb_build_object('peakPlan', jsonb_build_object(
+    'timeZone', plan.time_zone,
+    'acceptingVotes', plan.chosen_at IS NULL AND c.join_expires_at > statement_timestamp(),
+    'windows', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'id', w.window_id, 'weekday', w.weekday, 'startMinute', w.start_minute, 'endMinute', w.end_minute,
+        'chosen', w.chosen, 'nextStartAt', next.starts_at, 'nextEndAt', next.ends_at
+      ) || CASE WHEN include_totals THEN jsonb_build_object('votes', (
+        SELECT count(*) FROM cohort_peak_votes v WHERE v.cohort_id = c.id AND v.window_id = w.window_id
+      )) ELSE '{}'::jsonb END ORDER BY w.window_id)
+      FROM cohort_peak_windows w
+      LEFT JOIN LATERAL next_peak_window(plan.time_zone, w.weekday, w.start_minute, w.end_minute, statement_timestamp()) next ON true
+      WHERE w.cohort_id = c.id
+    )
+  ) || CASE WHEN receipt_member IS NOT NULL THEN jsonb_build_object('preferredWindowIds', ARRAY(
+    SELECT v.window_id FROM cohort_peak_votes v
+    WHERE v.cohort_id = c.id AND v.member_id = receipt_member ORDER BY v.window_id
+  )) ELSE '{}'::jsonb END)
+  FROM cohort_peak_plans plan WHERE plan.cohort_id = c.id AND recruiting_interest_limit(c) IS NOT NULL
+$body$;
+
 CREATE OR REPLACE FUNCTION public_status(c cohorts)
 RETURNS jsonb LANGUAGE sql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -411,8 +495,12 @@ AS $body$
       'paidCount', (SELECT count(*) FROM stripe_test_checkouts checkout
                     WHERE checkout.cohort_id = c.id AND checkout.status = 'paid')
     )) FROM stripe_test_cohorts p WHERE p.cohort_id = c.id
+  ), '{}'::jsonb) || coalesce((
+    SELECT jsonb_build_object('interestLimit', interest_limit) WHERE interest_limit IS NOT NULL
   ), '{}'::jsonb)
-  FROM members m WHERE m.cohort_id = c.id
+  FROM (SELECT recruiting_interest_limit(c) AS interest_limit) limits
+  LEFT JOIN members m ON m.cohort_id = c.id
+  GROUP BY interest_limit
 $body$;
 
 CREATE OR REPLACE FUNCTION private_status(c cohorts)
@@ -437,7 +525,7 @@ AS $body$
   ) || coalesce((
     SELECT jsonb_build_object('testQuote', p.quote)
     FROM stripe_test_cohorts p WHERE p.cohort_id = c.id AND p.quote IS NOT NULL
-  ), '{}'::jsonb)
+  ), '{}'::jsonb) || coalesce(peak_status(c, NULL, true), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION receipt_status(c cohorts, m members)
@@ -458,6 +546,7 @@ AS $body$
   ) || CASE WHEN m.id IS NOT NULL AND EXISTS (SELECT FROM stripe_test_cohorts p WHERE p.cohort_id = c.id)
     THEN jsonb_build_object('testPaymentState', stripe_test_member_status(m.id))
     ELSE '{}'::jsonb END
+  || coalesce(peak_status(c, m.id, false), '{}'::jsonb)
 $body$;
 
 CREATE OR REPLACE FUNCTION cohort_offer(boolean)
@@ -572,6 +661,132 @@ AS $body$
   FROM cohorts c WHERE c.owner_id = $1
 $body$;
 
+CREATE OR REPLACE FUNCTION publish_peak_windows(text, uuid, text, integer[], integer[], integer[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  plan cohort_peak_plans%ROWTYPE;
+  window_count integer := cardinality($4);
+BEGIN
+  SELECT * INTO c FROM cohorts WHERE id = $2 AND owner_id = $1 FOR UPDATE;
+  IF NOT FOUND OR recruiting_interest_limit(c) IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Planning cohort unavailable';
+  END IF;
+
+  IF $3 IS NULL OR $3 COLLATE "C" !~ '^[A-Z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$'
+     OR length($3) > 64 OR NOT EXISTS (SELECT FROM pg_timezone_names WHERE name = $3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH406', MESSAGE = 'Invalid peak time zone';
+  END IF;
+  IF window_count IS NULL OR window_count NOT BETWEEN 2 AND 4
+     OR cardinality($5) IS DISTINCT FROM window_count OR cardinality($6) IS DISTINCT FROM window_count
+     OR EXISTS (SELECT FROM unnest($4, $5, $6) AS w(day, start_minute, end_minute)
+                WHERE day IS NULL OR day NOT BETWEEN 1 AND 7
+                   OR start_minute IS NULL OR start_minute NOT BETWEEN 0 AND 1439
+                   OR end_minute IS NULL OR end_minute NOT BETWEEN 0 AND 1439
+                   OR start_minute = end_minute)
+     OR (SELECT count(DISTINCT w) FROM unnest($4, $5, $6) AS w(day, start_minute, end_minute)) <> window_count THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid peak windows';
+  END IF;
+
+  SELECT * INTO plan FROM cohort_peak_plans WHERE cohort_id = c.id;
+  IF FOUND THEN
+    IF plan.time_zone = $3 AND NOT EXISTS (
+      (SELECT w.day, w.start_minute, w.end_minute, w.ordinality
+       FROM unnest($4, $5, $6) WITH ORDINALITY AS w(day, start_minute, end_minute, ordinality))
+      EXCEPT
+      (SELECT weekday, start_minute, end_minute, window_id FROM cohort_peak_windows WHERE cohort_id = c.id)
+    ) AND (SELECT count(*) FROM cohort_peak_windows WHERE cohort_id = c.id) = window_count THEN
+      RETURN private_status(c);
+    END IF;
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Peak windows are already published';
+  END IF;
+  IF c.join_expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Signup is closed';
+  END IF;
+
+  INSERT INTO cohort_peak_plans (cohort_id, time_zone) VALUES (c.id, $3);
+  INSERT INTO cohort_peak_windows (cohort_id, window_id, weekday, start_minute, end_minute)
+  SELECT c.id, w.ordinality, w.day, w.start_minute, w.end_minute
+  FROM unnest($4, $5, $6) WITH ORDINALITY AS w(day, start_minute, end_minute, ordinality);
+  RETURN private_status(c);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION valid_peak_choices(uuid, integer[])
+RETURNS boolean LANGUAGE sql STABLE
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+  SELECT $2 IS NOT NULL AND (SELECT count(*) FROM cohort_peak_windows
+    WHERE cohort_id = $1 AND window_id = ANY($2)) = cardinality($2)
+$body$;
+
+CREATE OR REPLACE FUNCTION choose_peak_windows(text, uuid, integer[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  plan cohort_peak_plans%ROWTYPE;
+BEGIN
+  SELECT * INTO c FROM cohorts WHERE id = $2 AND owner_id = $1 FOR UPDATE;
+  IF NOT FOUND OR recruiting_interest_limit(c) IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Planning cohort unavailable';
+  END IF;
+  SELECT * INTO plan FROM cohort_peak_plans WHERE cohort_id = c.id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Peak windows unavailable';
+  END IF;
+  IF NOT valid_peak_choices(c.id, $3) OR cardinality($3) NOT BETWEEN 1 AND 2 THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Choose one or two peak windows';
+  END IF;
+
+  IF plan.chosen_at IS NOT NULL THEN
+    IF $3 @> ARRAY(SELECT window_id FROM cohort_peak_windows WHERE cohort_id = c.id AND chosen)
+     AND $3 <@ ARRAY(SELECT window_id FROM cohort_peak_windows WHERE cohort_id = c.id AND chosen) THEN
+      RETURN private_status(c);
+    END IF;
+    RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Peak windows are already chosen';
+  END IF;
+  UPDATE cohort_peak_windows SET chosen = true WHERE cohort_id = c.id AND window_id = ANY($3);
+  UPDATE cohort_peak_plans SET chosen_at = clock_timestamp() WHERE cohort_id = c.id;
+  RETURN private_status(c);
+END
+$body$;
+
+CREATE OR REPLACE FUNCTION save_peak_preferences(text, integer[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, tabehodai_cohort, pg_temp
+AS $body$
+DECLARE
+  c cohorts%ROWTYPE;
+  m members%ROWTYPE;
+  plan cohort_peak_plans%ROWTYPE;
+BEGIN
+  SELECT * INTO m FROM members WHERE valid_hash($1) AND receipt_hash = $1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Signup unavailable';
+  END IF;
+  SELECT * INTO c FROM cohorts WHERE id = m.cohort_id FOR UPDATE;
+  SELECT * INTO plan FROM cohort_peak_plans WHERE cohort_id = c.id;
+  IF NOT FOUND OR recruiting_interest_limit(c) IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH404', MESSAGE = 'Peak windows unavailable';
+  END IF;
+  IF plan.chosen_at IS NOT NULL OR c.join_expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH410', MESSAGE = 'Peak preferences are closed';
+  END IF;
+  IF NOT valid_peak_choices(c.id, $2) THEN
+    RAISE EXCEPTION USING ERRCODE = 'TH400', MESSAGE = 'Invalid peak preferences';
+  END IF;
+
+  DELETE FROM cohort_peak_votes WHERE cohort_id = c.id AND member_id = m.id;
+  INSERT INTO cohort_peak_votes (cohort_id, member_id, window_id)
+  SELECT c.id, m.id, window_id FROM unnest($2) AS choices(window_id);
+  RETURN receipt_status(c, m);
+END
+$body$;
+
 CREATE OR REPLACE FUNCTION insert_cohort(text, uuid, text, integer, integer, integer, text, boolean, boolean, text)
 RETURNS jsonb LANGUAGE plpgsql
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
@@ -661,7 +876,7 @@ CREATE OR REPLACE FUNCTION invite_status(text)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, tabehodai_cohort, pg_temp
 AS $body$
-  SELECT public_status(c) FROM cohorts c
+  SELECT public_status(c) || coalesce(peak_status(c, NULL, false), '{}'::jsonb) FROM cohorts c
   WHERE valid_hash($1) AND c.invite_hash = $1 AND c.join_expires_at > clock_timestamp()
 $body$;
 
@@ -727,7 +942,8 @@ BEGIN
 
   -- A repeated address responds like a fresh signup and cannot trigger more mail.
   IF NOT FOUND THEN
-    IF (SELECT count(*) FROM members WHERE cohort_id = c.id) >= greatest(8, 4 * c.member_count) THEN
+    IF (SELECT count(*) FROM members WHERE cohort_id = c.id) >=
+        coalesce(recruiting_interest_limit(c), greatest(8, 4 * c.member_count)) THEN
       RAISE EXCEPTION USING ERRCODE = 'TH409', MESSAGE = 'Invitation signup limit reached';
     END IF;
     INSERT INTO members (cohort_id, email, receipt_hash, joined_at)
@@ -1169,6 +1385,8 @@ GRANT EXECUTE ON FUNCTION
   create_recruiting_cohort(text, uuid, text, integer, integer, integer, text),
   stripe_test_offers(), stripe_test_quotes(), create_stripe_test_cohort(text, uuid, text, integer, integer, integer, text, text),
   invite_status(text), join_cohort(text, text, text), member_status(text),
+  publish_peak_windows(text, uuid, text, integer[], integer[], integer[]),
+  choose_peak_windows(text, uuid, integer[]), save_peak_preferences(text, integer[]),
   confirm_contact(text), redeem_claim(text)
 TO tabehodai_cohort_web;
 

@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 
 import { cohortLinkPrefix } from "../../../../control/cohorts/link-paths.mjs";
 import type { Claim, FriendSignupStatus, Invite, Member } from "../../lib/cohort-pilot";
+import { FriendPeakHours, PublicPeakHours } from "./peak-hours";
 import { CohortFacts, CopyValue, DateTime, Intro, MemberView, PilotError, canJoin, canStartTestCheckout, pilotAction, problem, useLinkToken } from "./pilot-client";
 
 type Signup = { invite: Invite; hasSignup: boolean };
@@ -64,7 +65,9 @@ function SignupLink({ token }: { token?: string | null }) {
         {signup && open && !signup.hasSignup && (testCheckout
           ? "Reserve one seat and try Stripe checkout with a test card."
           : recruiting
-          ? "Register your interest. Access depends on funding and available capacity."
+          ? signup.invite.peakPlan?.acceptingVotes
+            ? "Register your interest to tell the organizer which weekly times work for you."
+            : "Register your interest. Access depends on funding and available capacity."
           : "Want in? Confirm your email to claim a seat.")}
       </Intro>
       {token === null && <p className="panel pilot-card">Reopen the signup link from your organizer.</p>}
@@ -98,6 +101,7 @@ function SignupLink({ token }: { token?: string | null }) {
               </div>
             </form>
           ) : <p className="panel">This cohort is closed to new signups.</p>}
+          {signup.invite.peakPlan && <PublicPeakHours plan={signup.invite.peakPlan} />}
         </div>
       )}
     </>
@@ -173,6 +177,8 @@ export function SignupStatus({ cohortId }: { cohortId: string }) {
           </div>
           <p className="small">Last checked <DateTime value={checkedAt} /></p>
         </MemberView>
+        {member.peakPlan && <FriendPeakHours cohortId={cohortId} plan={member.peakPlan}
+          onUpdate={(member) => setSnapshot({ member, checkedAt: new Date().toISOString() })} />}
       </div>
     );
   }

@@ -51,6 +51,7 @@ function setup() {
     TRUNCATE tabehodai_cohort.stripe_test_checkouts, tabehodai_cohort.stripe_test_cohorts,
              tabehodai_cohort.stripe_test_prices,
              tabehodai_cohort.stripe_test_runpod_quotes,
+             tabehodai_cohort.cohort_peak_plans, tabehodai_cohort.cohort_peak_windows, tabehodai_cohort.cohort_peak_votes,
              tabehodai_cohort.offer, tabehodai_cohort.jobs, tabehodai_cohort.members,
              tabehodai_cohort.cohorts, tabehodai_cohort.capacity;
     INSERT INTO tabehodai_cohort.capacity DEFAULT VALUES;
@@ -161,6 +162,84 @@ test("organizer boundaries, invite expiry and bounded unverified signups", async
   await query(null, "UPDATE tabehodai_cohort.jobs SET valid_until = now() - interval '1 minute'");
   assert.equal(await web("confirm_contact", late.verification), null);
   assert.equal((await web("member_status", late.receipt)).confirmedAt, null);
+});
+
+test("weekly peak planning handles two groups of 25 without granting access", async () => {
+  await setup();
+  const id = randomUUID();
+  const invite = hash(randomUUID());
+  const published = () => web("publish_peak_windows", owner, id, "GMT", "{7,7}", "{90,1140}", "{150,1200}");
+  const cohort = await web("create_recruiting_cohort", owner, id, model, 3600, 4, 4, invite);
+  assert.equal(cohort.interestLimit, 50);
+  assert.equal(cohort.memberCount, 4);
+  assert.equal(cohort.concurrency, 4);
+  assert.equal(cohort.joinedCount, 0);
+  assert.equal(cohort.confirmedCount, 0);
+  await rejects(query("web", "SELECT * FROM tabehodai_cohort.cohort_peak_votes"), "42501");
+  await rejects(worker("save_peak_preferences", hash("worker"), "{1}"), "42501");
+  await rejects(web("publish_peak_windows", "other-owner", id, "America/New_York", "{7,7}", "{90,1140}", "{150,1200}"), "TH404");
+  await rejects(web("publish_peak_windows", owner, id, "UTC+1", "{7,7}", "{90,1140}", "{150,1200}"), "TH406");
+  await rejects(web("publish_peak_windows", owner, id, "UTC", "{7,7}", "{90,90}", "{150,150}"), "TH400");
+  assert.equal((await published()).peakPlan.windows.length, 2);
+  assert.equal((await published()).peakPlan.windows.length, 2);
+  await rejects(web("publish_peak_windows", owner, id, "UTC", "{7,7}", "{90,1140}", "{150,1200}"), "TH409");
+
+  const receipts = Array.from({ length: 50 }, (_, index) => hash(`peak-${index}`));
+  await query("web", `SELECT tabehodai_cohort.join_cohort('${invite}', 'friend-' || n || '@example.test',
+    encode(sha256(convert_to('peak-' || n, 'UTF8')), 'hex'))
+    FROM generate_series(0, 49) n`);
+  await rejects(web("join_cohort", invite, "overflow@example.test", hash("overflow")), "TH409");
+  await web("join_cohort", invite, "friend-0@example.test", hash("duplicate"));
+  assert.equal(await web("member_status", hash("duplicate")), null);
+  await rejects(web("save_peak_preferences", hash("duplicate"), "{1}"), "TH404");
+  await rejects(web("save_peak_preferences", receipts[2], "{3}"), "TH400");
+  await query("web", `SELECT tabehodai_cohort.save_peak_preferences(
+    encode(sha256(convert_to('peak-' || n, 'UTF8')), 'hex'),
+    ARRAY[CASE WHEN n < 25 THEN 1 ELSE 2 END])
+    FROM generate_series(0, 49) n`);
+  const privateView = await web("cohort_status", owner, id);
+  assert.equal(privateView.joinedCount, 50);
+  assert.equal(privateView.confirmedCount, 0);
+  assert.deepEqual(privateView.peakPlan.windows.map(({ votes }) => votes), [25, 25]);
+  assert.equal(JSON.stringify(privateView.peakPlan).includes("example.test"), false);
+  const publicView = await web("invite_status", invite);
+  assert.ok(!("votes" in publicView.peakPlan.windows[0]));
+  assert.ok(!("preferredWindowIds" in publicView.peakPlan));
+  const mine = await web("member_status", receipts[0]);
+  assert.deepEqual(mine.peakPlan.preferredWindowIds, [1]);
+  assert.ok(!("votes" in mine.peakPlan.windows[0]));
+  assert.deepEqual((await web("member_status", receipts[49])).peakPlan.preferredWindowIds, [2]);
+  await rejects(web("choose_peak_windows", "other-owner", id, "{1,2}"), "TH404");
+  await rejects(web("choose_peak_windows", owner, id, "{1,1}"), "TH400");
+  const chosen = await web("choose_peak_windows", owner, id, "{1,2}");
+  assert.equal(chosen.peakPlan.acceptingVotes, false);
+  assert.deepEqual(chosen.peakPlan.windows.map(({ chosen }) => chosen), [true, true]);
+  assert.deepEqual((await web("member_status", receipts[0])).peakPlan.windows.map(({ chosen }) => chosen), [true, true]);
+  await rejects(web("save_peak_preferences", receipts[0], "{2}"), "TH410");
+  assert.equal(await take(), null);
+  assert.equal(await query(null, "SELECT count(*) FROM tabehodai_cohort.jobs"), "0");
+
+  const funded = await create();
+  await rejects(web("publish_peak_windows", owner, funded.id, "UTC", "{7,7}", "{90,1140}", "{150,1200}"), "TH404");
+  const testQuote = (await quoteRunpod())[4];
+  const stripe = await web("create_stripe_test_cohort", owner, randomUUID(), model, 3600, 4, 4, hash("stripe-peak"), testQuote.id);
+  assert.ok(!("interestLimit" in stripe));
+  await rejects(web("publish_peak_windows", owner, stripe.id, "UTC", "{7,7}", "{90,1140}", "{150,1200}"), "TH404");
+});
+
+test("the weekly occurrence uses dated time-zone rules and skips spring gaps", async () => {
+  await setup();
+  const occurrences = async (day, start, end, anchor) => {
+    const response = await query(null, `SELECT jsonb_build_array(starts_at, ends_at)
+      FROM tabehodai_cohort.next_peak_window('America/New_York', ${day}, ${start}, ${end}, '${anchor}')`);
+    return JSON.parse(response).map((time) => new Date(time).toISOString());
+  };
+  assert.deepEqual(await occurrences(7, 150, 210, "2027-03-13T00:00Z"),
+    ["2027-03-21T06:30:00.000Z", "2027-03-21T07:30:00.000Z"]);
+  assert.deepEqual(await occurrences(7, 90, 150, "2027-11-06T00:00Z"),
+    ["2027-11-07T06:30:00.000Z", "2027-11-07T07:30:00.000Z"]);
+  assert.deepEqual(await occurrences(6, 1380, 60, "2027-11-05T00:00Z"),
+    ["2027-11-07T03:00:00.000Z", "2027-11-07T06:00:00.000Z"]);
 });
 
 test("rolling back to an earlier cohort writer preserves configured pilot funding", async () => {
