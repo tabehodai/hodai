@@ -79,7 +79,7 @@ http://{$TABEHODAI_PUBLIC_HOST:tabehod.ai}:18308 {
 
 	@landing {
 		method GET HEAD
-		path / /site.css /tabehodai.svg
+		path / /site.css /tabehodai.svg /tabehodai-hero.svg
 	}
 	handle @landing {
 		import https_pages {$TABEHODAI_PUBLIC_HOST:tabehod.ai} landing_pages
