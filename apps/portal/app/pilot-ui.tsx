@@ -8,14 +8,13 @@ export function PortalHeader({ role, action }: {
 }) {
   return (
     <header className="masthead">
-      {role === "Operator console" ? (
-        <>
-          <span className="brand">tabehodai</span>
-          <span className="role">{role}</span>
-        </>
-      ) : (
-        <a className="brand" href="/" aria-label="Tabehodai home">tabehodai</a>
-      )}
+      <div className="masthead-brand">
+        {role === "Operator console"
+          ? <span className="brand">tabehodai</span>
+          : <a className="brand" href="/" aria-label="Tabehodai home">tabehodai</a>}
+        <span className="brand-name" lang="ja">食べ放題</span>
+      </div>
+      {role === "Operator console" && <span className="role">{role}</span>}
       {action && <nav className="masthead-actions" aria-label={role ?? "Portal navigation"}>{action}</nav>}
     </header>
   );

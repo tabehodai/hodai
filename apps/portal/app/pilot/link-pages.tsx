@@ -54,7 +54,7 @@ function SignupLink({ token }: { token?: string | null }) {
   return (
     <>
       <Intro title="Join a pilot cohort">
-        {signup && open && !signup.hasSignup && "Use your email to confirm a seat."}
+        {signup && open && !signup.hasSignup && "Want in? Confirm your email to claim a seat."}
       </Intro>
       {token === null && <p className="panel pilot-card">Reopen the signup link from your organizer.</p>}
       {token !== null && loading && <p role="status">Loading your signup link…</p>}
