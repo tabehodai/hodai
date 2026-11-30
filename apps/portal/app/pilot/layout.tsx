@@ -11,7 +11,7 @@ export default function PilotLayout({ children }: { children: ReactNode }) {
 
   return (
     <div className="shell pilot-shell">
-      <PortalHeader role="Cohort pilot" action={<a href="/">Existing key portal</a>} />
+      <PortalHeader role="Cohort pilot" action={<a href="/member">Member access</a>} />
       <main>{children}</main>
     </div>
   );

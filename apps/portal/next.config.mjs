@@ -1,15 +1,27 @@
 import { fileURLToPath } from "node:url";
 
+const publicRoutes = [
+  { source: "/login", destination: "/pilot" },
+  { source: "/member", destination: "/" },
+  { source: "/join", destination: "/pilot/join" },
+  { source: "/confirm", destination: "/pilot/confirm" },
+  { source: "/access", destination: "/pilot/access" },
+  { source: "/status/:cohortId", destination: "/pilot/status/:cohortId" },
+];
+
 /** @type {import('next').NextConfig} */
 const config = {
   poweredByHeader: false,
   turbopack: { root: fileURLToPath(new URL("../../", import.meta.url)) },
+  async rewrites() {
+    return publicRoutes;
+  },
   async headers() {
     return [
-      {
-        source: "/pilot/:path*",
+      ...["/pilot/:path*", ...publicRoutes.map(({ source }) => source)].map((source) => ({
+        source,
         headers: [{ key: "Cache-Control", value: "private, no-store" }],
-      },
+      })),
       {
         source: "/:path*",
         headers: [

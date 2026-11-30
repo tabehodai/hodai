@@ -13,7 +13,7 @@ export default function Home() {
 
   return (
     <div className="shell">
-      <PortalHeader role="Member portal" action={pilotEnabled() ? <a href="/pilot">Organize a pilot</a> : undefined} />
+      <PortalHeader role="Member portal" action={pilotEnabled() ? <a href="/login">Sign in</a> : undefined} />
       <main>
         <MemberPortal />
       </main>

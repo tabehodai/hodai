@@ -269,17 +269,19 @@ test("private claims and confirmations are member-bound and stable across mail r
   assert.equal((await worker.runOnce()).outcome, "retry");
   assert.equal((await worker.runOnce()).outcome, "sent");
   assert.deepEqual(mailAttempts[0], mailAttempts[1]);
-  const confirmation = /\/pilot\/confirm#confirm=(\S+)/.exec(mailAttempts[0].text)[1];
+  const confirmation = /\/confirm#confirm=(\S+)/.exec(mailAttempts[0].text)[1];
+  assert.doesNotMatch(mailAttempts[0].text, /\/pilot\/confirm/);
   assert.equal(events[0][3], createHash("sha256").update(confirmation).digest("hex"));
   assert.equal(mailAttempts[0].to, members[0].email);
 
   setJob({ kind: "notify", id: "notify", validUntil: iso(180), members: [members[0]] });
   assert.equal((await worker.runOnce()).outcome, "sent");
-  const firstClaim = /\/pilot\/access#claim=(\S+)/.exec(mailAttempts[2].text)[1];
+  const firstClaim = /\/access#claim=(\S+)/.exec(mailAttempts[2].text)[1];
+  assert.doesNotMatch(mailAttempts[2].text, /\/pilot\/access/);
   assert.notEqual(confirmation, firstClaim);
   setJob({ members: [members[1]] });
   await worker.runOnce();
-  const secondClaim = /\/pilot\/access#claim=(\S+)/.exec(mailAttempts[3].text)[1];
+  const secondClaim = /\/access#claim=(\S+)/.exec(mailAttempts[3].text)[1];
   assert.notEqual(firstClaim, secondClaim);
   assert.equal(mailAttempts.some(({ text }) => text.includes("sk-key-for-")), false);
 });

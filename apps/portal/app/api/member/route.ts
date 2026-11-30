@@ -1,4 +1,4 @@
-import { isMemberPortal, origin, sha256 } from "../../../lib/config";
+import { isMemberPortal, matchesPortalOrigin, origin, sha256 } from "../../../lib/config";
 import { checkMemberKey, publicApiBase, servingAvailability } from "../../../lib/gateway";
 import { guardPilotIngress } from "../../../lib/pilot-ingress";
 import { memberSnapshot } from "../../../lib/store";
@@ -43,7 +43,7 @@ export async function POST(request: Request) {
   if (rejected) return rejected;
 
   try {
-    if (request.headers.get("origin") !== origin(process.env.TABEHODAI_PORTAL_ORIGIN)) {
+    if (!matchesPortalOrigin(request, origin(process.env.TABEHODAI_PORTAL_ORIGIN))) {
       return reply({ error: "Open the member portal to check usage." }, 403);
     }
     if (request.headers.get("content-type") !== "application/json") {

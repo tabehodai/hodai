@@ -18,6 +18,7 @@ import {
   UUID,
 } from "../../../lib/cohort-session";
 import { cohortQuery, redeemClaim } from "../../../lib/cohort-store";
+import { matchesPortalOrigin } from "../../../lib/config";
 import { guardPilotIngress } from "../../../lib/pilot-ingress";
 
 type PrivateCohort = Omit<Cohort, "inviteUrl">;
@@ -74,7 +75,7 @@ async function input(request: Request): Promise<Record<string, unknown> | null> 
 }
 
 function shareLink(cohort: PrivateCohort): Cohort {
-  return { ...cohort, inviteUrl: pilotOrigin() + "/pilot/join#invite=" + inviteToken(cohort.id) };
+  return { ...cohort, inviteUrl: pilotOrigin() + "/join#invite=" + inviteToken(cohort.id) };
 }
 
 function boundedInteger(value: unknown) {
@@ -146,7 +147,7 @@ export async function POST(request: NextRequest) {
   if (rejected) return rejected;
 
   try {
-    if (request.headers.get("origin") !== pilotOrigin()) return fail("Open the pilot portal to continue.", 403);
+    if (!matchesPortalOrigin(request, pilotOrigin())) return fail("Open the pilot portal to continue.", 403);
     if (request.headers.get("content-type") !== "application/json") return fail("Open the pilot portal to continue.", 415);
 
     const body = await input(request);
