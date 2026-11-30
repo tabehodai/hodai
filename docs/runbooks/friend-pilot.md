@@ -47,9 +47,10 @@ The preview assumes all selected seats pay. It adds the markup to the Runpod
 total, divides by the selected seat count, and rounds the result up to a cent.
 It then finds the smallest whole-cent charge that covers that share after one
 Stripe fee. The percentage fee is calculated on the charge and rounded to the
-nearest cent, with half cents rounded up. The fixed fee applies once per
-successful test payment. Quotes outside the supported USD charge range of
-50 to 99,999,999 cents are unavailable for that seat count.
+nearest cent, with half cents rounded up. The sandbox simulates payments. The
+preview includes one modeled fixed fee per paid seat using the configured
+live-fee assumptions. Quotes outside the supported USD charge range of 50 to
+99,999,999 cents are unavailable for that seat count.
 [Stripe fee rounding](https://stripe.com/legal/pricing-policy)
 
 Set an offer signup window of at least one hour. Friends can start a new test
